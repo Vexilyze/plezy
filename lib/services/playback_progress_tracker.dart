@@ -203,6 +203,7 @@ class PlaybackProgressTracker {
   Future<void>? _serverTerminationStop;
 
   Future<void>? _stoppedProgressFuture;
+  bool _retired = false;
 
   Duration? _lastProgressNotifiedPosition;
   Duration? _lastReportablePosition;
@@ -254,6 +255,7 @@ class PlaybackProgressTracker {
   /// know where the item truly starts pass it here; timer ticks always read
   /// live state.
   void startTracking({Duration? initialPosition, Duration? initialDuration}) {
+    if (_retired) return;
     if (_progressTimer != null) {
       appLogger.w('Progress tracking already started');
       return;
@@ -301,7 +303,7 @@ class PlaybackProgressTracker {
   /// timed out.
   void _sendPausedKeepalive() {
     final keepalive = onPausedKeepalive;
-    if (keepalive == null || _pausedKeepaliveInFlight) return;
+    if (_retired || keepalive == null || _pausedKeepaliveInFlight) return;
     _pausedKeepaliveInFlight = true;
     unawaited(keepalive().whenComplete(() => _pausedKeepaliveInFlight = false));
   }
@@ -314,6 +316,18 @@ class PlaybackProgressTracker {
     appLogger.d('Stopped progress tracking');
   }
 
+  /// Retire a stale player without overwriting progress watched elsewhere.
+  /// The position saved when backgrounding remains valid; waking an obsolete
+  /// session must not issue another stop, queue a failed old report, or publish
+  /// a late watch-state update. This tracker cannot be resumed after retirement.
+  void retireWithoutReporting() {
+    if (_retired) return;
+    _retired = true;
+    stopTracking();
+    _reportSession?.retireWithoutReporting();
+    _deliveredProgressAcknowledgements.clear();
+  }
+
   /// [state] can be 'playing', 'paused', or 'stopped'. The overrides exist
   /// for reports that must not read live player state — a terminal report
   /// retried after stop() has released the native pipeline would otherwise
@@ -323,6 +337,7 @@ class PlaybackProgressTracker {
   }
 
   Future<void> sendStoppedProgressOnce({Duration? positionOverride}) {
+    if (_retired) return Future<void>.value();
     final existing = _stoppedProgressFuture;
     if (existing != null) return existing;
     final future = _serverTerminatedSession
@@ -348,6 +363,7 @@ class PlaybackProgressTracker {
   bool get stoppedByServer => _serverTerminatedSession;
 
   void resumeAfterStoppedReport() {
+    if (_retired) return;
     _stoppedProgressFuture = null;
     // A server-side termination latched against the old session does not
     // apply to the new one (and its fresh transcode needs its keepalive).
@@ -384,7 +400,7 @@ class PlaybackProgressTracker {
   /// Deliberately not a failure: no backoff and no offline-queue write —
   /// the server received the report and answered it.
   void _handleServerTermination(PlaybackSessionTerminatedException e) {
-    if (_serverTerminatedSession) return;
+    if (_retired || _serverTerminatedSession) return;
     _serverTerminatedSession = true;
     // Terminated while paused (the paused-too-long case): the viewer
     // unpausing is the resume.
@@ -400,6 +416,7 @@ class PlaybackProgressTracker {
   /// the end, the watch) without re-opening a live session.
   Future<void> _sendStoppedAfterServerTermination(Duration? positionOverride) async {
     await _serverTerminationStop;
+    if (_retired) return;
     if (_serverTerminatedSession) {
       _resetReportSession();
       // The termination's stop settled the local progress event at the stop's
@@ -410,6 +427,7 @@ class PlaybackProgressTracker {
   }
 
   Future<void> _sendProgress(String state, {Duration? positionOverride, Duration? durationOverride}) async {
+    if (_retired) return;
     Duration? attemptedPosition;
     Duration? attemptedDuration;
     try {
@@ -508,7 +526,7 @@ class PlaybackProgressTracker {
   }
 
   Future<void> _queueOnlineFailureProgress(Duration position, Duration duration) async {
-    if (!queueOnOnlineFailure || offlineWatchService == null) return;
+    if (_retired || !queueOnOnlineFailure || offlineWatchService == null) return;
     if (duration.inMilliseconds == 0) return;
     try {
       await _sendOfflineProgress(_clampPosition(position, duration), duration);
@@ -518,6 +536,7 @@ class PlaybackProgressTracker {
   }
 
   void _recordProgressFailure(Object e) {
+    if (_retired) return;
     _consecutiveFailures++;
     // Exponential backoff: skip 1, 2, 4, 8... ticks (capped at 6 ≈ 60s)
     _ticksToSkip = (1 << (_consecutiveFailures - 1)).clamp(1, 6);
@@ -541,7 +560,7 @@ class PlaybackProgressTracker {
     bool force = false,
     required bool serverAcknowledged,
   }) {
-    if (_scrobbled) return;
+    if (_retired || _scrobbled) return;
     if (position.inMilliseconds <= 0 || duration.inMilliseconds <= 0) return;
     if (force) {
       if (_stopProgressNotified) return;
@@ -575,7 +594,7 @@ class PlaybackProgressTracker {
   }) async {
     final c = client;
     final session = _reportSession;
-    if (c == null || session == null) return false;
+    if (_retired || c == null || session == null) return false;
 
     final snapshot = PlaybackReportSnapshot(
       state: state,
@@ -584,6 +603,7 @@ class PlaybackProgressTracker {
       resolveStreamSelection: _currentStreamSelection,
     );
     final accepted = await session.report(snapshot);
+    if (_retired) return false;
 
     if (accepted && allowScrobble) {
       await _maybeScrobble(c, position, duration);
@@ -607,6 +627,7 @@ class PlaybackProgressTracker {
   /// whose every report sits above the threshold, or one resuming past it, is
   /// never marked server-side.
   void _onReportDelivered(PlaybackReportSnapshot snapshot) {
+    if (_retired) return;
     final c = client;
     // The same backend as the client's, but read from the item so the
     // classification matches the pattern already used for track selection
@@ -660,7 +681,7 @@ class PlaybackProgressTracker {
   /// report — between them those cover every transition that can change the
   /// answer.
   Future<void> _settleServerMark(MediaServerClient? c) async {
-    if (c == null || !_scrobbled || _serverMarkSettled) return;
+    if (_retired || c == null || !_scrobbled || _serverMarkSettled) return;
     // Backends that mark played from the playback-stopped report do it there,
     // and the terminal stop is always sent. An explicit mark on top would
     // double-scrobble through the Jellyfin Trakt plugin (#1287).
@@ -720,6 +741,7 @@ class PlaybackProgressTracker {
   /// suppressed. Idempotent: the id is cleared so repeated settle paths and
   /// the delivery callback cannot promote twice.
   void _promoteWatchedPatch() {
+    if (_retired) return;
     final patchId = _watchedPatchId;
     if (patchId == null) return;
     _watchedPatchId = null;
@@ -736,7 +758,7 @@ class PlaybackProgressTracker {
   /// unwatched. Hook failures are logged and never un-settle the mark.
   Future<void> _runScrobbledHook() async {
     final hook = onScrobbled;
-    if (hook == null || _scrobbledHookRan) return;
+    if (_retired || hook == null || _scrobbledHookRan) return;
     _scrobbledHookRan = true;
     try {
       await hook();
@@ -746,7 +768,8 @@ class PlaybackProgressTracker {
   }
 
   Future<void> _maybeScrobble(MediaServerClient c, Duration position, Duration duration) async {
-    if (_scrobbled ||
+    if (_retired ||
+        _scrobbled ||
         !isWatchedProgress(
           positionMs: position.inMilliseconds,
           durationMs: duration.inMilliseconds,
@@ -859,6 +882,7 @@ class PlaybackProgressTracker {
 
   /// Queue progress update locally (offline mode)
   Future<void> _sendOfflineProgress(Duration position, Duration duration) async {
+    if (_retired) return;
     final serverId = metadata.serverId;
     if (serverId == null) {
       appLogger.w('Cannot queue offline progress: serverId is null');

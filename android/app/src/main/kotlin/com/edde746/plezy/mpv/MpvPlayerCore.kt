@@ -19,6 +19,7 @@ import android.view.ViewTreeObserver
 import com.edde746.mpv.*
 import com.edde746.plezy.NativeModuleCache
 import com.edde746.plezy.TvDetection
+import com.edde746.plezy.TvPlaybackResumeGuard
 import com.edde746.plezy.exoplayer.DoviBridge
 import com.edde746.plezy.shared.AudioFocusManager
 import com.edde746.plezy.shared.DeviceQuirks
@@ -819,6 +820,7 @@ class MpvPlayerCore private constructor(
     if (Looper.myLooper() == Looper.getMainLooper()) block() else mainHandler.post(block)
   }
 
+  private val tvResumeGuard = TvPlaybackResumeGuard(context, video = !audioOnly)
   private var audioFocusManager: AudioFocusManager? = null
 
   @Volatile private var cachedPaused: Boolean = true
@@ -2494,7 +2496,7 @@ class MpvPlayerCore private constructor(
   private fun requestAutoResume(reason: String) {
     val p = player
     if (p == null && propertyWriterOverride == null) return
-    if (disposing) return
+    if (disposing || !tvResumeGuard.permitsAutomaticResume()) return
 
     val intentGeneration = synchronized(publicPauseIntentLock) {
       if (resumeBlockedByPublicPause) {
@@ -2517,7 +2519,8 @@ class MpvPlayerCore private constructor(
           val shouldResume = synchronized(publicPauseIntentLock) {
             !pausedForAudioFocusLoss &&
               !resumeBlockedByPublicPause &&
-              publicPauseIntentGeneration == intentGeneration
+              publicPauseIntentGeneration == intentGeneration &&
+              tvResumeGuard.permitsAutomaticResume()
           }
           if (!shouldResume) {
             PlayerDebugLog.d(TAG) { "Skipping stale auto-resume after $reason" }
@@ -2625,6 +2628,7 @@ class MpvPlayerCore private constructor(
   fun setPauseIntentForLoad(paused: Boolean) {
     if (!isInitialized || disposing || !scope.isActive) return
 
+    if (!paused) tvResumeGuard.recordPlayIntent(true)
     synchronized(publicPauseIntentLock) {
       publicPauseIntentGeneration += 1L
       desiredPaused = paused
@@ -2863,6 +2867,7 @@ class MpvPlayerCore private constructor(
         return
       }
     }
+    if (paused == false) tvResumeGuard.recordPlayIntent(true)
     val pauseIntent = paused?.let {
       synchronized(publicPauseIntentLock) {
         PublicPauseIntent(

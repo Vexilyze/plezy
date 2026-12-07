@@ -403,7 +403,12 @@ class PlexClient
         _PlexCollectionMethods,
         _PlexPlayQueueMethods,
         _PlexMetadataEditMethods
-    implements MediaServerClient, ScopedMediaServerClient, GracefullyCloseable, MediaDeletionPermissionClient {
+    implements
+        MediaServerClient,
+        ScopedMediaServerClient,
+        GracefullyCloseable,
+        MediaDeletionPermissionClient,
+        FreshWatchStateClient {
   @override
   PlexConfig config;
 
@@ -3500,6 +3505,18 @@ class PlexClient
         id,
         shouldFallback: _shouldFallbackPlexItemLookup,
       );
+      return metadata == null ? null : PlexMappers.mediaItem(metadata);
+    } on MediaServerHttpException catch (error) {
+      if (error.statusCode == 404) return null;
+      rethrow;
+    }
+  }
+
+  @override
+  Future<MediaItem?> fetchFreshWatchState(String itemId) async {
+    if (isOfflineMode) return null;
+    try {
+      final (:metadata, onDeckEpisode: _) = await _getMetadataWithImages(itemId, shouldFallback: (_) => false);
       return metadata == null ? null : PlexMappers.mediaItem(metadata);
     } on MediaServerHttpException catch (error) {
       if (error.statusCode == 404) return null;

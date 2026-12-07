@@ -257,3 +257,13 @@ class WatchPatchPromotionNotifier extends BaseNotifier<WatchPatchPromotion> {
     notify(WatchPatchPromotion(patchId));
   }
 }
+
+/// An exact queued revision superseded by a newer authoritative server state.
+/// This is not a watch/unwatch event: those would purge unrelated newer progress.
+class WatchPatchDiscardNotifier extends BaseNotifier<WatchPatchId> {
+  static final _instance = WatchPatchDiscardNotifier._internal();
+  factory WatchPatchDiscardNotifier() => _instance;
+  WatchPatchDiscardNotifier._internal();
+
+  void discard(WatchPatchId patchId) => notify(patchId);
+}

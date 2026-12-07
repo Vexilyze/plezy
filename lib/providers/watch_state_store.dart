@@ -118,10 +118,13 @@ class WatchStateStore extends ChangeNotifier with DisposableChangeNotifierMixin 
     // not WatchStateEvents, and BaseNotifier carries exactly one typed
     // stream, so they cannot arrive on the channel above.
     _promotionSubscription = WatchPatchPromotionNotifier().stream.listen(_onPromotion);
+    _discardSubscription = WatchPatchDiscardNotifier().stream.listen(_onDiscard);
   }
 
   StreamSubscription<WatchStateEvent>? _subscription;
   StreamSubscription<WatchPatchPromotion>? _promotionSubscription;
+  StreamSubscription<WatchPatchId>? _discardSubscription;
+  final Set<WatchPatchId> _discardedPatches = {};
   final Map<String, _WatchStatePatchEntry> _patches = {};
   final Map<String, _WatchStatePatchEntry> _hydratedPatches = {};
   String? _activeProfileId;
@@ -297,6 +300,7 @@ class WatchStateStore extends ChangeNotifier with DisposableChangeNotifierMixin 
   void setActiveProfileId(String? profileId) {
     if (_activeProfileId == profileId) return;
     _activeProfileId = profileId;
+    _discardedPatches.clear();
     if (_patches.isEmpty && _hydratedPatches.isEmpty && _observedAt.isEmpty) return;
     _patches.clear();
     _hydratedPatches.clear();
@@ -320,6 +324,7 @@ class WatchStateStore extends ChangeNotifier with DisposableChangeNotifierMixin 
   void setHydratedPatches(Iterable<HydratedWatchStatePatch> patches) {
     final next = <String, _WatchStatePatchEntry>{};
     for (final hydrated in patches) {
+      if (_discardedPatches.contains(hydrated.patchId)) continue;
       final candidate = _WatchStatePatchEntry(
         hydrated.patch,
         updatedAt: hydrated.updatedAt,
@@ -340,6 +345,7 @@ class WatchStateStore extends ChangeNotifier with DisposableChangeNotifierMixin 
   }
 
   void _onWatchStateEvent(WatchStateEvent event) {
+    if (_discardedPatches.contains(event.patchId)) return;
     final snapshot = WatchStateResolver.fromEvent(event);
     if (snapshot.isEmpty) return;
     final activeScope = _activeClientScopesByServer[event.serverId];
@@ -398,6 +404,20 @@ class WatchStateStore extends ChangeNotifier with DisposableChangeNotifierMixin 
     safeNotifyListeners();
   }
 
+  void _onDiscard(WatchPatchId patchId) {
+    // A hydration or local event already in flight must not resurrect the
+    // discarded revision. A newer same-item revision has a different identity.
+    _discardedPatches.add(patchId);
+    // Retain recent identities for overlapping database/event deliveries;
+    // a profile left running for months must not retain all past conflicts.
+    if (_discardedPatches.length > 1024) _discardedPatches.remove(_discardedPatches.first);
+    final sessionKey = _keyForPatchId(_patches, patchId);
+    final hydratedKey = _keyForPatchId(_hydratedPatches, patchId);
+    if (sessionKey != null) _patches.remove(sessionKey);
+    if (hydratedKey != null) _hydratedPatches.remove(hydratedKey);
+    if (sessionKey != null || hydratedKey != null) safeNotifyListeners();
+  }
+
   static String? _keyForPatchId(Map<String, _WatchStatePatchEntry> entries, WatchPatchId patchId) {
     for (final entry in entries.entries) {
       if (entry.value.patchId == patchId) return entry.key;
@@ -411,6 +431,8 @@ class WatchStateStore extends ChangeNotifier with DisposableChangeNotifierMixin 
     _subscription = null;
     _promotionSubscription?.cancel();
     _promotionSubscription = null;
+    _discardSubscription?.cancel();
+    _discardSubscription = null;
     super.dispose();
   }
 }

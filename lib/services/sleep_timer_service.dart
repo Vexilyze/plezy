@@ -1,22 +1,27 @@
 import 'dart:async';
 import 'package:flutter/foundation.dart';
 import '../utils/app_logger.dart';
+import 'tv_power_service.dart';
 
 /// Service to manage sleep timer functionality
 /// Allows setting a timer to pause/stop playback after a specified duration
 class SleepTimerService extends ChangeNotifier {
   static final SleepTimerService _instance = SleepTimerService._internal();
   factory SleepTimerService() => _instance;
-  SleepTimerService._internal() : _now = DateTime.now;
+  SleepTimerService._internal() : _now = DateTime.now, _tvPower = TvPowerService.instance;
 
   @visibleForTesting
-  SleepTimerService.withClock(DateTime Function() now) : _now = now;
+  SleepTimerService.withClock(this._now, {this._tvPower});
   final DateTime Function() _now;
+  final TvPowerService? _tvPower;
+  StreamSubscription<TvPowerState>? _powerSubscription;
+  int _standbyGeneration = 0;
 
   Timer? _timer;
   DateTime? _endTime;
   Duration? _duration;
   Duration? _originalDuration;
+  DateTime? _selectionStartedAt;
   Object? _playbackOwner;
   VoidCallback? _onTimerComplete;
   bool _needsRestart = false;
@@ -61,6 +66,7 @@ class SleepTimerService extends ChangeNotifier {
 
   /// Replace the playback target without changing the selected timer or deadline.
   void bindPlayback({required Object owner, required VoidCallback onComplete}) {
+    _observeTvPower();
     _playbackOwner = owner;
     _onTimerComplete = onComplete;
   }
@@ -79,9 +85,12 @@ class SleepTimerService extends ChangeNotifier {
   }
 
   void startTimer(Duration duration) {
+    _observeTvPower();
     cancelTimer();
+    if (_tvPower?.state.supported == true && !_tvPower!.state.isInteractive) return;
 
     _originalDuration = duration;
+    _selectionStartedAt = _now();
     _duration = duration;
     _endTime = _now().add(duration);
 
@@ -107,9 +116,12 @@ class SleepTimerService extends ChangeNotifier {
   /// Unlike [startTimer], no periodic timer runs — playback completion is reported
   /// externally via [notifyVideoCompleted].
   void armEndOfVideo() {
+    _observeTvPower();
     cancelTimer();
+    if (_tvPower?.state.supported == true && !_tvPower!.state.isInteractive) return;
 
     _endOfVideoArmed = true;
+    _selectionStartedAt = _now();
 
     appLogger.d('Sleep timer armed: end of current video');
     notifyListeners();
@@ -143,9 +155,16 @@ class SleepTimerService extends ChangeNotifier {
 
   /// Cancel the timer configuration and pending restart, keeping playback bound.
   void cancelTimer() {
+    final hadPendingPrompt = _promptPending;
     _revision++;
     _promptPending = false;
-    if (_timer != null || _originalDuration != null || _endOfVideoArmed || _needsRestart || _restartAsEndOfVideo) {
+    _selectionStartedAt = null;
+    if (_timer != null ||
+        _originalDuration != null ||
+        _endOfVideoArmed ||
+        _needsRestart ||
+        _restartAsEndOfVideo ||
+        hadPendingPrompt) {
       appLogger.d('Sleep timer cancelled');
       _timer?.cancel();
       _timer = null;
@@ -159,6 +178,40 @@ class SleepTimerService extends ChangeNotifier {
     }
   }
 
+  void _observeTvPower() {
+    final power = _tvPower;
+    if (power == null || _powerSubscription != null) return;
+    _standbyGeneration = power.state.generation;
+    _powerSubscription = power.events.listen((state) {
+      if (!state.supported || state.generation == _standbyGeneration) return;
+      _standbyGeneration = state.generation;
+      // The first native reply may contain standby history from before the
+      // viewer selected a new timer. An awake historical snapshot is a baseline,
+      // while a currently sleeping device always cancels the selection.
+      if (state.isInteractive &&
+          state.lastStandbyAt != null &&
+          _selectionStartedAt != null &&
+          state.lastStandbyAt!.isBefore(_selectionStartedAt!)) {
+        return;
+      }
+      cancelForStandby();
+    });
+    power.ensureStarted();
+    if (power.state.supported && !power.state.isInteractive) cancelForStandby();
+  }
+
+  /// Standby ends this viewing session's timer, including a pending prompt or
+  /// restart retained by an outgoing player. The bound player remains usable.
+  void cancelForStandby() {
+    cancelTimer();
+  }
+
+  /// Retiring an old route must not cancel a timer already owned by a newer
+  /// player (next episode or a deliberate fresh launch).
+  void cancelForPlaybackOwner(Object owner) {
+    if (identical(_playbackOwner, owner)) cancelTimer();
+  }
+
   void restartTimer() {
     if (_originalDuration != null) {
       startTimer(_originalDuration!);
@@ -169,6 +222,7 @@ class SleepTimerService extends ChangeNotifier {
   void restartIfNeeded() {
     if (!_needsRestart) return;
     _needsRestart = false;
+    final selectionStartedAt = _selectionStartedAt;
 
     if (_restartAsEndOfVideo) {
       _restartAsEndOfVideo = false;
@@ -176,6 +230,9 @@ class SleepTimerService extends ChangeNotifier {
     } else if (_originalDuration != null) {
       startTimer(_originalDuration!);
     }
+    // Automatic reentry continues the earlier selection. It must still be
+    // invalidated by a standby snapshot that Dart only receives after reentry.
+    if (isActive) _selectionStartedAt = selectionStartedAt;
   }
 
   void extendTimer(Duration additionalTime) {
@@ -211,6 +268,7 @@ class SleepTimerService extends ChangeNotifier {
   @override
   void dispose() {
     _timer?.cancel();
+    _powerSubscription?.cancel();
     _playbackOwner = null;
     _onTimerComplete = null;
     _completedController.close();

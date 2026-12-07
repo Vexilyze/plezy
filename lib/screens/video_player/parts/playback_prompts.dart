@@ -207,7 +207,7 @@ extension _VideoPlayerPlaybackPromptMethods on VideoPlayerScreenState {
   /// platform that pauses playback there ([shouldPauseVideoForBackground]).
   /// PiP stays visible, and its own path advances without a prompt.
   bool _playNextPromptOutOfSight() {
-    if (_playbackHeldForProfileSelection) return true;
+    if (_playbackHeld) return true;
     if (PipService().isPipActive.value) return false;
     final isAutomotive = PlatformDetector.isAutomotive();
     final state = WidgetsBinding.instance.lifecycleState;
@@ -374,7 +374,7 @@ extension _VideoPlayerPlaybackPromptMethods on VideoPlayerScreenState {
 
     _stillWatchingTimer?.cancel();
     _stillWatchingTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
-      if (!mounted) {
+      if (!mounted || !SleepTimerService().hasPendingPrompt) {
         timer.cancel();
         return;
       }
@@ -385,6 +385,15 @@ extension _VideoPlayerPlaybackPromptMethods on VideoPlayerScreenState {
         _onStillWatchingTimeout();
       }
     });
+  }
+
+  void _handleSleepTimerChanged() {
+    if (!mounted || _shuttingDown || !_showStillWatchingPrompt || SleepTimerService().hasPendingPrompt) return;
+    // A native standby cancels the selection without acknowledging the prompt.
+    // Do not use _dismissStillWatching: that path restarts its original duration.
+    _stillWatchingTimer?.cancel();
+    _unfocusStillWatchingPrompt();
+    _setPlayerState(() => _showStillWatchingPrompt = false);
   }
 
   void _onStillWatchingTimeout() {
@@ -442,12 +451,25 @@ extension _VideoPlayerPlaybackPromptMethods on VideoPlayerScreenState {
     _stillWatchingContinueFocusNode.unfocus();
   }
 
-  Future<void> _completeSleepTimer() {
+  Future<void> _completeSleepTimer() async {
     final currentPlayer = player;
-    if (!mounted || _shuttingDown || currentPlayer == null) return Future<void>.value();
+    if (!mounted || _shuttingDown || currentPlayer == null) return;
     final generation = ++_sleepCompletionGeneration;
     final timerRevision = SleepTimerService().revision;
     final itemKey = _currentMetadata.globalKey;
+    final power = await TvPowerService.instance.refresh();
+    if (!mounted ||
+        _shuttingDown ||
+        player != currentPlayer ||
+        _currentMetadata.globalKey != itemKey ||
+        _sleepCompletionGeneration != generation ||
+        SleepTimerService().revision != timerRevision) {
+      return;
+    }
+    if (power.supported && !power.isInteractive) {
+      SleepTimerService().cancelForStandby();
+      return;
+    }
     _episode.autoPlayTimer?.cancel();
     _episode.completionLatch.latch();
     _setPlayerState(() => _episode.showPlayNextDialog = false);
@@ -472,8 +494,12 @@ extension _VideoPlayerPlaybackPromptMethods on VideoPlayerScreenState {
       shouldSleep: () =>
           TvSleepService.isAndroidTv && SettingsService.instance.read(SettingsService.sleepTimerSleepDevice),
       sleep: () async {
-        final result = await const TvSleepService().sleep();
-        if (!mounted || result == TvSleepResult.requested) return;
+        final result = await const TvSleepService().sleep(expectedStandbyGeneration: power.generation);
+        if (result == TvSleepResult.requested || result == TvSleepResult.cancelled) {
+          if (SleepTimerService().revision == timerRevision) SleepTimerService().cancelForStandby();
+          return;
+        }
+        if (!mounted) return;
         showErrorSnackBar(
           context,
           result == TvSleepResult.permissionRequired ? t.tvSleep.permissionLost : t.tvSleep.sleepFailed,

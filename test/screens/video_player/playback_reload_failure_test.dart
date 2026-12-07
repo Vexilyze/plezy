@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openwatchparty/openwatchparty.dart' as owp;
+import 'package:intl/date_symbol_data_local.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:plezy/database/app_database.dart';
 import 'package:plezy/i18n/strings.g.dart';
@@ -33,6 +34,7 @@ import 'package:plezy/services/playback_coordinator.dart';
 import 'package:plezy/services/plex_client.dart';
 import 'package:plezy/services/settings_service.dart';
 import 'package:plezy/services/sleep_timer_service.dart';
+import 'package:plezy/services/tv_power_service.dart';
 import 'package:plezy/utils/platform_detector.dart';
 import 'package:plezy/utils/active_client_scope.dart';
 import 'package:plezy/utils/external_ids.dart';
@@ -717,6 +719,261 @@ void main() {
     key.currentState!.player = fakePlayer;
     return (key: key, player: fakePlayer);
   }
+
+  group('stale Android TV session', () {
+    Future<void> withTvChannels(
+      WidgetTester tester, {
+      required String methodChannelName,
+      required String eventChannelName,
+      required Future<void> Function() testBody,
+    }) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      PlatformDetector.debugSetIsDesktopOSOverride(false);
+      await TvDetectionService.getInstance(forceTv: true);
+      await initializeDateFormatting('en');
+      try {
+        await withMockPlayerChannels(
+          methodChannelName: methodChannelName,
+          eventChannelName: eventChannelName,
+          testBody: testBody,
+        );
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        debugDefaultTargetPlatformOverride = null;
+        PlatformDetector.debugSetIsDesktopOSOverride(null);
+        TvDetectionService.debugReset();
+      }
+    }
+
+    for (final suspended in [false, true]) {
+      testWidgets('long return exits Home without replay or old history writes (suspended=$suspended)', (tester) async {
+        await withTvChannels(
+          tester,
+          methodChannelName: 'com.plezy/mpv_player',
+          eventChannelName: 'com.plezy/mpv_player/events',
+          testBody: () async {
+            final client = _ReloadClient();
+            final fakePlayer = _ExitPlayer();
+            final screen = await _pushExitScreen(tester, db: db, client: client, fakePlayer: fakePlayer);
+            final state = screen.key.currentState!;
+            await state.debugMarkPlaybackStartedForTesting();
+            await tester.pump();
+            var now = DateTime(2026, 12, 7, 20);
+            state.debugSetTvSessionClockForTesting(() => now);
+            fakePlayer.setPosition(const Duration(minutes: 12));
+            SleepTimerService().armEndOfVideo();
+            tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+            tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+            await tester.pump();
+            await tester.pump();
+            final stops = client.reports.where((r) => r.kind == PlaybackReportKind.stopped).toList();
+            expect(
+              stops.last.position,
+              const Duration(minutes: 12),
+              reason: 'departure saves before native pause resets state',
+            );
+            if (suspended) {
+              await state.debugSuspendForTvBackgroundForTesting();
+              expect(fakePlayer.stopCalls, greaterThan(0));
+            }
+            await tester.pump();
+            final reportsAtDeparture = client.reports.length;
+            final opensAtDeparture = fakePlayer.openCalls;
+            final playsAtDeparture = fakePlayer.commandLog.where((c) => c == 'play').length;
+
+            // Android may freeze Dart: advance the policy clock without firing
+            // the grace timer or heartbeats. Another device watched farther now.
+            now = now.add(const Duration(minutes: 30));
+            tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+            tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+            expect(state.debugTvSessionExpiredForTesting, isTrue, reason: 'fence is synchronous');
+            fakePlayer.emitPlaying(true); // a late native focus-gain notification
+            await pumpUntil(tester, () => screen.key.currentState == null);
+            expect(find.text('Browse'), findsOneWidget);
+            expect(screen.key.currentState, isNull);
+            expect(SleepTimerService().isActive, isFalse, reason: 'expired sessions cannot retain a sleep timer');
+            SleepTimerService().restartTimer();
+            expect(SleepTimerService().isActive, isFalse);
+            expect(fakePlayer.openCalls, opensAtDeparture);
+            expect(fakePlayer.commandLog.where((c) => c == 'play').length, playsAtDeparture);
+            expect(
+              client.reports.length,
+              reportsAtDeparture,
+              reason: 'wake, route exit and dispose must not report old progress',
+            );
+          },
+        );
+      });
+    }
+
+    testWidgets('short background return retains player and resumes reporting', (tester) async {
+      await withTvChannels(
+        tester,
+        methodChannelName: 'com.plezy/mpv_player',
+        eventChannelName: 'com.plezy/mpv_player/events',
+        testBody: () async {
+          final client = _ReloadClient();
+          final fakePlayer = _ExitPlayer();
+          final screen = await _pushExitScreen(tester, db: db, client: client, fakePlayer: fakePlayer);
+          final state = screen.key.currentState!;
+          await state.debugMarkPlaybackStartedForTesting();
+          await tester.pump();
+          var now = DateTime(2026, 12, 7, 20);
+          state.debugSetTvSessionClockForTesting(() => now);
+          tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+          tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+          await tester.pump();
+          await tester.pump();
+          final reports = client.reports.length;
+          now = now.add(const Duration(minutes: 2));
+          tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+          tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+          await tester.pump();
+          await tester.pump();
+          expect(screen.key.currentState, same(state));
+          expect(state.debugTvSessionExpiredForTesting, isFalse);
+          expect(fakePlayer.state.playing, isTrue);
+          expect(client.reports.length, greaterThan(reports));
+        },
+      );
+    });
+
+    testWidgets('retained native OFF on wake discards history without a late departure write', (tester) async {
+      await withTvChannels(
+        tester,
+        methodChannelName: 'com.plezy/mpv_player',
+        eventChannelName: 'com.plezy/mpv_player/events',
+        testBody: () async {
+          final client = _ReloadClient();
+          final fakePlayer = _ExitPlayer();
+          final screen = await _pushExitScreen(tester, db: db, client: client, fakePlayer: fakePlayer);
+          final state = screen.key.currentState!;
+          await state.debugMarkPlaybackStartedForTesting();
+          await tester.pump();
+          var now = DateTime(2026, 12, 7, 20);
+          state.debugSetTvSessionClockForTesting(() => now);
+          final standbyAt = now.add(const Duration(minutes: 1));
+          final reports = client.reports.length;
+          final opens = fakePlayer.openCalls;
+          now = now.add(const Duration(hours: 8));
+          state.debugHandleTvPowerForTesting(TvPowerState(supported: true, lastStandbyAt: standbyAt, generation: 1));
+          expect(state.debugTvSessionExpiredForTesting, isTrue);
+          await pumpUntil(tester, () => screen.key.currentState == null);
+          expect(screen.key.currentState, isNull);
+          expect(fakePlayer.openCalls, opens);
+          expect(client.reports.length, reports);
+        },
+      );
+    });
+
+    testWidgets('active PiP does not become a stale background session', (tester) async {
+      await withTvChannels(
+        tester,
+        methodChannelName: 'com.plezy/mpv_player',
+        eventChannelName: 'com.plezy/mpv_player/events',
+        testBody: () async {
+          final client = _ReloadClient();
+          final fakePlayer = _ExitPlayer();
+          final screen = await _pushExitScreen(tester, db: db, client: client, fakePlayer: fakePlayer);
+          final state = screen.key.currentState!;
+          await state.debugMarkPlaybackStartedForTesting();
+          await tester.pump();
+          var now = DateTime(2026, 12, 7, 20);
+          state.debugSetTvSessionClockForTesting(() => now);
+          final stoppedBefore = client.reports.where((r) => r.kind == PlaybackReportKind.stopped).length;
+          PipService().isPipActive.value = true;
+          try {
+            tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+            tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+            await tester.pump();
+            final standbyAt = now;
+            now = now.add(const Duration(hours: 8));
+            state.debugHandleTvPowerForTesting(TvPowerState(supported: true, lastStandbyAt: standbyAt, generation: 1));
+            tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+            tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+            await tester.pump();
+            await tester.pump();
+            expect(screen.key.currentState, same(state));
+            expect(state.debugTvSessionExpiredForTesting, isFalse);
+            expect(fakePlayer.state.playing, isTrue);
+            expect(client.reports.where((r) => r.kind == PlaybackReportKind.stopped).length, stoppedBefore);
+          } finally {
+            PipService().isPipActive.value = false;
+          }
+        },
+      );
+    });
+
+    testWidgets('same-item launch before resumed replaces the stale route without a late Home pop', (tester) async {
+      await withTvChannels(
+        tester,
+        methodChannelName: 'com.plezy/mpv_player',
+        eventChannelName: 'com.plezy/mpv_player/events',
+        testBody: () async {
+          final screen = await _pushExitScreen(tester, db: db, client: _ReloadClient(), fakePlayer: _ExitPlayer());
+          final state = screen.key.currentState!;
+          var now = DateTime(2026, 12, 7, 20);
+          state.debugSetTvSessionClockForTesting(() => now);
+          final identity = VideoPlayerLaunchIdentity(
+            metadata: testMediaItem(id: 'exit-committed', serverId: 'srv-1', backend: MediaBackend.jellyfin),
+            mediaIndex: 0,
+            selectedMediaSourceId: null,
+            selectedQualityPreset: TranscodeQualityPreset.original,
+            isOffline: false,
+            routeKind: VideoPlayerRouteKind.vod,
+          );
+          expect(VideoPlayerScreenState.isNavigationActive(identity), isTrue);
+          tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+          tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+          await tester.pump();
+          now = now.add(const Duration(hours: 8));
+          expect(VideoPlayerScreenState.isNavigationActive(identity), isFalse);
+          unawaited(
+            VideoPlayerRoute(
+              builder: (_) => const Scaffold(body: Text('New explicit playback')),
+            ).push(screen.navigator.currentState!),
+          );
+          tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+          tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+          await tester.pump(const Duration(seconds: 2));
+          await tester.pump();
+          expect(screen.key.currentState, isNull);
+          expect(find.text('New explicit playback'), findsOneWidget);
+        },
+      );
+    });
+
+    testWidgets('expiry preserves a covering launch or profile gate', (tester) async {
+      await withTvChannels(
+        tester,
+        methodChannelName: 'com.plezy/mpv_player',
+        eventChannelName: 'com.plezy/mpv_player/events',
+        testBody: () async {
+          final screen = await _pushExitScreen(tester, db: db, client: _ReloadClient(), fakePlayer: _ExitPlayer());
+          final state = screen.key.currentState!;
+          await state.debugMarkPlaybackStartedForTesting();
+          await tester.pump();
+          var now = DateTime(2026, 12, 7, 20);
+          state.debugSetTvSessionClockForTesting(() => now);
+          tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+          tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+          await tester.pump();
+          unawaited(
+            screen.navigator.currentState!.push(
+              MaterialPageRoute<void>(builder: (_) => const Scaffold(body: Text('Intentional new screen'))),
+            ),
+          );
+          await tester.pump();
+          now = now.add(const Duration(hours: 8));
+          tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+          tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+          await pumpUntil(tester, () => screen.key.currentState == null);
+          expect(screen.key.currentState, isNull);
+          expect(find.text('Intentional new screen'), findsOneWidget);
+        },
+      );
+    });
+  });
 
   group('TV background suspend', () {
     testWidgets('a suspend under the Play Next prompt restores the prompt and its countdown', (tester) async {
@@ -1428,7 +1685,10 @@ _pushExitScreen(
         ChangeNotifierProvider<MultiServerProvider>.value(value: multi.provider),
         ChangeNotifierProvider<OfflineWatchSyncService>.value(value: offlineWatch),
         ChangeNotifierProvider<AccountPreferencesController>.value(value: accountPreferences),
-        if (watchTogether != null) ChangeNotifierProvider<WatchTogetherProvider>.value(value: watchTogether),
+        if (watchTogether != null)
+          ChangeNotifierProvider<WatchTogetherProvider>.value(value: watchTogether)
+        else
+          ChangeNotifierProvider(create: (_) => WatchTogetherProvider()),
         Provider<AppDatabase>.value(value: db),
       ],
       child: MaterialApp(

@@ -64,6 +64,14 @@ void main() {
       return response;
     }
 
+    test('fresh watch-state conflict lookup cannot use cached metadata after a transport failure', () async {
+      await seedItem('watch-state');
+      final client = makeClient((_) async => throw http.ClientException('offline'));
+      addTearDown(client.close);
+      await expectLater(client.fetchFreshWatchState('watch-state'), throwsA(isA<Exception>()));
+      expect((await client.fetchItem('watch-state'))?.title, 'Cached item');
+    });
+
     Future<({MediaItem? item, MediaItem? onDeckEpisode})> lookup(
       PlexClient client,
       String id, {

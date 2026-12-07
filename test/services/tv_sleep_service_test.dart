@@ -39,4 +39,13 @@ void main() {
     });
     expect(await service.sleep(), TvSleepResult.failed);
   });
+
+  test('sleep passes its standby generation and treats a stale native request as cancelled', () async {
+    messenger.setMockMethodCallHandler(TvSleepService.channel, (call) async {
+      expect(call.method, 'sleep');
+      expect(call.arguments, {'expectedStandbyGeneration': 4});
+      return 'cancelled';
+    });
+    expect(await service.sleep(expectedStandbyGeneration: 4), TvSleepResult.cancelled);
+  });
 }

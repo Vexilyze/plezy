@@ -30,6 +30,45 @@ void main() {
     SleepTimerService().cancelTimer();
   });
 
+  testWidgets('standby closes a pending prompt and wake cannot run its old timeout or restart', (tester) async {
+    final nativeInitialize = Completer<bool>();
+    final sleepTimer = SleepTimerService();
+    var completed = 0;
+    final completionSubscription = sleepTimer.onCompleted.listen((_) => completed++);
+    addTearDown(completionSubscription.cancel);
+    await withMockPlayerChannels(
+      methodChannelName: 'com.plezy/mpv_player',
+      eventChannelName: 'com.plezy/mpv_player/events',
+      methodHandler: (call) {
+        if (call.method == 'initialize') return nativeInitialize.future;
+        return Future<Object?>.value(null);
+      },
+      testBody: () async {
+        final key = GlobalKey<VideoPlayerScreenState>();
+        await tester.pumpWidget(_screen(key));
+        sleepTimer.startTimer(const Duration(minutes: 30));
+        sleepTimer.extendTimer(const Duration(minutes: -31));
+        await tester.pump(const Duration(seconds: 1));
+        await tester.pump();
+        expect(key.currentState!.debugStillWatchingPromptVisibleForTesting, isTrue);
+
+        sleepTimer.cancelForStandby();
+        await tester.pump();
+        expect(key.currentState!.debugStillWatchingPromptVisibleForTesting, isFalse);
+        await tester.pump(const Duration(minutes: 31));
+        expect(completed, 0);
+        expect(sleepTimer.originalDuration, isNull);
+        expect(sleepTimer.hasPendingPrompt, isFalse);
+        expect(sleepTimer.isActive, isFalse);
+        await tester.pumpWidget(const SizedBox.shrink());
+        sleepTimer.restartIfNeeded();
+        expect(sleepTimer.isActive, isFalse);
+        nativeInitialize.complete(true);
+        await tester.pump();
+      },
+    );
+  });
+
   testWidgets('unanswered player prompt completes the timer exactly once after its grace period', (tester) async {
     final nativeInitialize = Completer<bool>();
     final sleepTimer = SleepTimerService();

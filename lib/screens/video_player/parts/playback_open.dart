@@ -914,7 +914,7 @@ extension _VideoPlayerOpenMethods on VideoPlayerScreenState {
         // tuning and track work, and a car that starts driving in between has already spent its
         // restriction pausing the outgoing item. `DD-3` allows video no exemption, and the gated
         // resume paths start it once parked.
-        play: shouldPlay && automotivePlaybackAllowedNow() && !_playbackHeldForProfileSelection,
+        play: shouldPlay && automotivePlaybackAllowedNow() && !_playbackHeld,
         externalSubtitles: externalSubtitles,
         timelineDuration: timing.timelineDuration,
         timelineOffset: timing.timelineOffset,

@@ -229,6 +229,16 @@ class _DelayedStartClient extends _FakePlexClient {
   }
 }
 
+class _DelayedStopClient extends _FakePlexClient {
+  final stopGate = Completer<void>();
+
+  @override
+  Future<void> onPlaybackReport(PlaybackReportCall call) async {
+    if (call.kind == PlaybackReportKind.stopped) await stopGate.future;
+    await super.onPlaybackReport(call);
+  }
+}
+
 class _DelayedProgressClient extends _FakePlexClient {
   final List<int> progressAttempts = [];
   final List<Completer<void>> progressGates = [];
@@ -1703,6 +1713,68 @@ void main() {
       expect(action!.viewOffset, 100000);
       expect(action.shouldMarkWatched, isTrue);
     });
+
+    test('retirement preserves an existing offline position without rewriting it on teardown', () async {
+      final (svc: svc, db: db, mgr: mgr) = await makeOfflineService();
+      addTearDown(() async {
+        svc.dispose();
+        mgr.dispose();
+        await db.close();
+      });
+      final player = _FakePlayer(position: const Duration(seconds: 12), duration: const Duration(seconds: 60));
+      final tracker = PlaybackProgressTracker(
+        client: null,
+        metadata: _meta(),
+        player: player,
+        isOffline: true,
+        offlineWatchService: svc,
+      );
+      addTearDown(tracker.dispose);
+      await tracker.sendProgress('paused');
+      final before = (await db.getLatestWatchAction('srv:42'))!;
+
+      tracker.retireWithoutReporting();
+      player.position = const Duration(seconds: 55);
+      tracker.resumeAfterStoppedReport();
+      await tracker.sendProgress('playing');
+      await tracker.sendStoppedProgressOnce();
+
+      final after = (await db.getLatestWatchAction('srv:42'))!;
+      expect(after.viewOffset, 12000);
+      expect(after.updatedAt, before.updatedAt);
+      expect(after.shouldMarkWatched, isFalse);
+    });
+
+    test('a late network failure from a retired tracker cannot replace newer queued progress', () async {
+      final (svc: svc, db: db, mgr: mgr) = await makeOfflineService();
+      addTearDown(() async {
+        svc.dispose();
+        mgr.dispose();
+        await db.close();
+      });
+      final client = _DelayedStartClient();
+      final tracker = PlaybackProgressTracker(
+        client: client,
+        metadata: _meta(),
+        player: _FakePlayer(position: const Duration(seconds: 10), duration: const Duration(seconds: 100)),
+        offlineWatchService: svc,
+        queueOnOnlineFailure: true,
+      );
+      addTearDown(tracker.dispose);
+      await tracker.sendProgress('playing');
+      await pumpEventQueue();
+      tracker.retireWithoutReporting();
+      await svc.queueProgressUpdate(serverId: ServerId('srv'), itemId: '42', viewOffset: 40000, duration: 100000);
+      final newer = (await db.getLatestWatchAction('srv:42'))!;
+
+      client.startCompleter.completeError(StateError('old request timed out after wake'));
+      await pumpEventQueue();
+      await tracker.sendStoppedProgressOnce();
+
+      final after = (await db.getLatestWatchAction('srv:42'))!;
+      expect(after.viewOffset, 40000);
+      expect(after.updatedAt, newer.updatedAt);
+    });
   });
 
   group('WatchStateNotifier event on "stopped"', () {
@@ -2231,6 +2303,90 @@ void main() {
   });
 
   group('lifecycle', () {
+    test('retirement permanently stops paused heartbeats, keepalives, and later stop reports', () {
+      fakeAsync((async) {
+        final client = _FakePlexClient();
+        var keepalives = 0;
+        final player = _FakePlayer(position: const Duration(seconds: 5), duration: const Duration(seconds: 100));
+        final tracker = PlaybackProgressTracker(
+          client: client,
+          metadata: _meta(),
+          player: player,
+          onPausedKeepalive: () async {
+            keepalives++;
+          },
+          updateInterval: const Duration(seconds: 1),
+        );
+        tracker.startTracking();
+        async.flushMicrotasks();
+        player.playing = false;
+        async.elapse(const Duration(seconds: 1));
+        expect(keepalives, 1);
+        final before = client.updateProgressCalls.toList();
+
+        tracker.retireWithoutReporting();
+        tracker.retireWithoutReporting();
+        tracker.resumeAfterStoppedReport();
+        tracker.startTracking();
+        unawaited(tracker.sendProgress('playing'));
+        unawaited(tracker.sendStoppedProgressOnce());
+        async.elapse(const Duration(hours: 12));
+        expect(client.updateProgressCalls, before);
+        expect(keepalives, 1);
+        tracker.dispose();
+      });
+    });
+
+    test('retirement suppresses late progress, watched events, and scrobbles', () async {
+      final client = _DelayedStartClient();
+      final events = <WatchStateEvent>[];
+      final sub = WatchStateNotifier().stream.where((event) => event.affectsItem('retired')).listen(events.add);
+      addTearDown(sub.cancel);
+      var hooks = 0;
+      final tracker = PlaybackProgressTracker(
+        client: client,
+        metadata: _meta(ratingKey: 'retired'),
+        player: _FakePlayer(position: const Duration(seconds: 95), duration: const Duration(seconds: 100)),
+        onScrobbled: () async {
+          hooks++;
+        },
+      );
+      addTearDown(tracker.dispose);
+      await tracker.sendProgress('playing');
+      await pumpEventQueue();
+      tracker.retireWithoutReporting();
+      client.startCompleter.complete();
+      await pumpEventQueue();
+      await tracker.sendStoppedProgressOnce();
+      expect(client.updateProgressCalls, hasLength(1), reason: 'only the already-issued start can finish');
+      expect(events, isEmpty);
+      expect(client.markWatchedCalls, isEmpty);
+      expect(hooks, 0);
+    });
+
+    test('retired teardown does not wait for a previously sent stop or publish its late result', () async {
+      final client = _DelayedStopClient();
+      final events = <WatchStateEvent>[];
+      final sub = WatchStateNotifier().stream.where((event) => event.affectsItem('retired-stop')).listen(events.add);
+      addTearDown(sub.cancel);
+      final tracker = PlaybackProgressTracker(
+        client: client,
+        metadata: _meta(ratingKey: 'retired-stop'),
+        player: _FakePlayer(position: const Duration(seconds: 20), duration: const Duration(seconds: 100)),
+      );
+      addTearDown(tracker.dispose);
+      final initialStop = tracker.sendStoppedProgressOnce();
+      await pumpEventQueue();
+      tracker.retireWithoutReporting();
+      await tracker.sendStoppedProgressOnce();
+      expect(client.stopGate.isCompleted, isFalse);
+      client.stopGate.complete();
+      await initialStop;
+      await pumpEventQueue();
+      expect(client.updateProgressCalls, hasLength(1));
+      expect(events, isEmpty);
+    });
+
     test('startTracking + stopTracking is a clean no-op for an inactive player', () async {
       final client = _FakePlexClient();
       final player = _FakePlayer(playing: false); // not active

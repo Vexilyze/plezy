@@ -108,7 +108,7 @@ extension _VideoPlayerPlaybackServiceMethods on VideoPlayerScreenState {
     _http503Watchdog.disarm();
     unawaited(Sentry.addBreadcrumb(Breadcrumb(message: 'First frame ready', category: 'player')));
     final progressTracker = _progressTracker;
-    if (progressTracker != null && currentPlayer.state.isActive) {
+    if (progressTracker != null && currentPlayer.state.isActive && !_tvPlaybackHeld) {
       unawaited(progressTracker.sendProgress('playing'));
     }
 
@@ -537,7 +537,6 @@ extension _VideoPlayerPlaybackServiceMethods on VideoPlayerScreenState {
           }
         },
       );
-      _progressTracker!.startTracking();
     } else if (_isOfflinePlayback) {
       _progressTracker = PlaybackProgressTracker(
         client: null,
@@ -548,7 +547,11 @@ extension _VideoPlayerPlaybackServiceMethods on VideoPlayerScreenState {
         canReportPlayback: () => _firstFrame.rendered && !_hasFatalPlaybackError,
         hasRenderedPlayback: () => _firstFrame.rendered,
       );
-      _progressTracker!.startTracking();
+    }
+    if (_tvPlaybackHeld) {
+      _tvBackgroundTracker = _progressTracker;
+    } else {
+      _progressTracker?.startTracking();
     }
   }
 
@@ -696,8 +699,7 @@ extension _VideoPlayerPlaybackServiceMethods on VideoPlayerScreenState {
       // playback-intent wrappers below, so `onPause` can never be denied: a
       // gated `canControlPlayback` would make the router swallow `PauseEvent`.
       canControlPlayback: _canControlPlayback,
-      canNavigateMediaItems: () =>
-          _canNavigateMediaItems() && automotivePlaybackAllowedNow() && !_playbackHeldForProfileSelection,
+      canNavigateMediaItems: () => _canNavigateMediaItems() && automotivePlaybackAllowedNow() && !_playbackHeld,
       onPlay: () {
         final currentPlayer = player;
         if (currentPlayer == null) return;
@@ -762,6 +764,17 @@ extension _VideoPlayerPlaybackServiceMethods on VideoPlayerScreenState {
   }
 
   void _onPlayingStateChanged(bool isPlaying) {
+    if (_shuttingDown) return;
+    if (_tvPlaybackHeld) {
+      // A delayed native pause/play notification belongs to the departure,
+      // whose final report is already captured. Do not reopen its timeline.
+      final currentPlayer = player;
+      if (isPlaying && currentPlayer != null) {
+        _dispatchPlaybackIntent(_pauseWithPlaybackIntent(currentPlayer), source: 'TV background hold');
+      }
+      unawaited(_wakelockController.setEnabled(false));
+      return;
+    }
     if (!isPlaying) {
       _lastPlaybackPauseAt = DateTime.now();
     }
@@ -797,7 +810,7 @@ extension _VideoPlayerPlaybackServiceMethods on VideoPlayerScreenState {
       return;
     }
 
-    if (isPlaying && _playbackHeldForProfileSelection) {
+    if (isPlaying && _playbackHeld) {
       // As for the vehicle above: a native resume (audio-focus regain) skips
       // the playback-intent wrappers, and nothing may play the covered session
       // before the resume profile picker gets a choice.

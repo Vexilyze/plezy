@@ -4,6 +4,64 @@ bool shouldPauseVideoForBackground({required bool isHandheld, required bool isTv
     isHandheld || isTv || isAutomotive;
 
 extension _VideoPlayerLifecycleMethods on VideoPlayerScreenState {
+  /// Capture progress at departure, while it is still this device's current
+  /// viewing position. Waiting until tomorrow's wake can overwrite playback
+  /// that continued on another device in the meantime.
+  void _beginTvAbsence({DateTime? at}) {
+    if (!_usesTvStaleSession || _shouldSkipForPip || _shuttingDown) return;
+    if (!_tvStaleSession.background(at: at)) return;
+    if (_retireExpiredTvSession()) return; // A retained native OFF, learned on wake.
+    final currentPlayer = player;
+    final backgroundPosition = currentPlayer?.state.position;
+    _wasPlayingBeforeInactive = _wasPlayingBeforeInactive || (currentPlayer?.state.isActive ?? false);
+    _episode.autoPlayTimer?.cancel();
+    _watchTogetherProvider?.setBackgrounded(true);
+    _tvBackgroundTracker = _progressTracker;
+    _progressTracker?.stopTracking();
+    // Live TV's background policy owns its tuned session and capture buffer.
+    // Its ordinary hidden handler stops only sessions that cannot be retained.
+    _tvBackgroundReport = widget.isLive ? null : _sendStoppedProgressOnce(positionOverride: backgroundPosition);
+    // Always dispatch pause, even if focus loss already paused native playback:
+    // the explicit command also revokes its automatic focus-regain resume.
+    if (currentPlayer != null) {
+      _dispatchPlaybackIntent(_pauseWithPlaybackIntent(currentPlayer), source: 'TV standby');
+    }
+  }
+
+  void _handleTvPowerState(TvPowerState state) {
+    if (!mounted || _shuttingDown || !_usesTvStaleSession || !state.supported) return;
+    final standbyAt = state.lastStandbyAt;
+    if (standbyAt != null) _beginTvAbsence(at: standbyAt);
+    if (_shuttingDown) return;
+    if (!state.isInteractive) {
+      _beginTvAbsence();
+      _enqueueLifecycleTransition('tv_screen_off', _handleAppHidden);
+    } else if (_tvStaleSession.isAway && WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+      _tvResumeCheckPending = true;
+      if (!_retireExpiredTvSession()) _enqueueLifecycleTransition('tv_screen_on', _handleAppResumed);
+    }
+  }
+
+  /// Synchronous fence, before any queued lifecycle or native play event. A
+  /// frozen grace timer is irrelevant: a never-suspended player expires too.
+  bool _retireExpiredTvSession() {
+    if (!_usesTvStaleSession || !_tvStaleSession.expireIfNeeded()) return false;
+    _wasPlayingBeforeInactive = false;
+    _playbackIntentShouldPlay = false;
+    _tvSuspend.cancelGrace();
+    _episode.autoPlayTimer?.cancel();
+    _stillWatchingTimer?.cancel();
+    _progressTracker?.retireWithoutReporting();
+    _tvBackgroundTracker?.retireWithoutReporting();
+    SleepTimerService().cancelForPlaybackOwner(this);
+    _recordLifecycleState('resumed', action: 'expired_tv_session_return_home');
+    // The profile picker lives on the root navigator, so returning this
+    // profile's nested navigator Home preserves the PIN/selection gate.
+    // If a new route now covers this player, remove only the obsolete player.
+    unawaited(_exitPlayerRoute(navigateHome: true, allowCovered: true));
+    return true;
+  }
+
   void _enqueueLifecycleTransition(String label, Future<void> Function() transition) {
     _lifecycleTransition = _lifecycleTransition
         .catchError((Object error, StackTrace stackTrace) {
@@ -160,6 +218,33 @@ extension _VideoPlayerLifecycleMethods on VideoPlayerScreenState {
 
   Future<void> _handleAppResumed() async {
     if (_shuttingDown) return;
+    if (_usesTvStaleSession && !_shouldSkipForPip) {
+      _tvResumeCheckPending = true;
+      if (_retireExpiredTvSession()) return;
+      final power = await TvPowerService.instance.refresh();
+      if (!mounted || _shuttingDown) return;
+      if (power.lastStandbyAt case final at?) _beginTvAbsence(at: at);
+      if (_shuttingDown || _retireExpiredTvSession()) return;
+      if (!power.isInteractive || WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) return;
+
+      // A brief break resumes the existing reporting session only once its
+      // departure report has settled. A reload creates its own fresh tracker.
+      final backgroundTracker = _tvBackgroundTracker;
+      await _tvBackgroundReport;
+      if (!mounted || _shuttingDown || _retireExpiredTvSession()) return;
+      if (!TvPowerService.instance.state.isInteractive ||
+          WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+        return;
+      }
+      if (!_tvSuspend.suspended && backgroundTracker != null && identical(backgroundTracker, _progressTracker)) {
+        backgroundTracker.resumeAfterStoppedReport();
+        backgroundTracker.startTracking();
+      }
+      _tvBackgroundTracker = null;
+      _tvBackgroundReport = null;
+      _tvStaleSession.foreground();
+      _tvResumeCheckPending = false;
+    }
     _recordLifecycleState('resumed', action: 'begin');
     _watchTogetherProvider?.setBackgrounded(false);
 
@@ -218,6 +303,9 @@ extension _VideoPlayerLifecycleMethods on VideoPlayerScreenState {
     }
 
     _resumeLiveTimelineAfterBackgroundIfNeeded();
+    if (_usesTvStaleSession && _episode.showPlayNextDialog && _episode.autoPlayCountdown.value > 0) {
+      _startAutoPlayTimer();
+    }
     _recordLifecycleState('resumed', action: 'complete');
   }
 
@@ -330,8 +418,10 @@ extension _VideoPlayerLifecycleMethods on VideoPlayerScreenState {
       // and the pause stays resumable in place.
       await stoppedReport;
       if (_shuttingDown) return;
-      _progressTracker?.resumeAfterStoppedReport();
-      _progressTracker?.startTracking();
+      if (!_tvPlaybackHeld) {
+        _progressTracker?.resumeAfterStoppedReport();
+        _progressTracker?.startTracking();
+      }
       appLogger.w('TV background suspend failed; player left paused', error: e);
       return;
     }
@@ -365,6 +455,12 @@ extension _VideoPlayerLifecycleMethods on VideoPlayerScreenState {
       await Future<void>.delayed(TvBackgroundSuspendState.stopReportRetryDelay);
       final tracker = _progressTracker;
       if (!mounted || _shuttingDown || tracker == null || !_tvSuspend.suspended) return;
+      // Timers may be delivered before the resume callback after deep standby.
+      // Never retry yesterday's stop when another device may have moved on.
+      if (_tvStaleSession.expireIfNeeded()) {
+        tracker.retireWithoutReporting();
+        return;
+      }
       if (tracker.stoppedReportDelivered) return;
       await tracker.sendProgress('stopped', positionOverride: position, durationOverride: duration);
     }

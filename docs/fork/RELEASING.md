@@ -79,8 +79,9 @@ not promised. Keep the published APK and its checksum as the exact release artif
 4. Tag that exact commit with `v` followed by the complete pubspec version, including `+build`:
 
 ```bash
-git tag -a 'v2.26.1+164' -m 'Plezy TV build 2.26.1+164'
-git push origin 'v2.26.1+164'
+release_version=$(python3 scripts/pubspec_version.py)
+git tag -a "v$release_version" -m "Plezy TV build $release_version"
+git push origin "v$release_version"
 ```
 
 The **Plezy Android release** workflow runs only in `Vexilyze/plezy`. It analyzes the

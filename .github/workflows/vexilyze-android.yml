@@ -108,6 +108,13 @@ jobs:
           flutter test \
             test/android/network_security_config_test.dart \
             test/utils/certificate_trust_test.dart \
+            test/services/tv_power_service_test.dart \
+            test/screens/video_player/tv_stale_session_test.dart \
+            test/screens/video_player/playback_reload_failure_test.dart \
+            test/services/playback_progress_tracker_test.dart \
+            test/services/playback_report_session_test.dart \
+            test/providers/watch_state_store_test.dart \
+            test/services/offline_watch_sync_service_test.dart \
             test/services/tv_sleep_service_test.dart \
             test/screens/settings/tv_sleep_settings_screen_test.dart \
             test/screens/video_player/sleep_timer_completion_test.dart \
@@ -129,6 +136,8 @@ jobs:
             --tests com.edde746.plezy.watchnext.WatchNextProviderTest \
             --tests com.edde746.plezy.watchnext.SystemShelfArtworkManifestTest \
             --tests com.edde746.plezy.AppIconSwitcherTest \
+            --tests com.edde746.plezy.TvPowerMonitorTest \
+            --tests com.edde746.plezy.TvPlaybackResumeGuardTest \
             --tests com.edde746.plezy.ExternalPlayerChannelTest
 
       - name: Check Android API compatibility

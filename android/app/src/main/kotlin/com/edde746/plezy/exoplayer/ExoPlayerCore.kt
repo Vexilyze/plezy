@@ -70,6 +70,7 @@ import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.SubtitleView
 import com.edde746.mpv.MediaCodecQuery
 import com.edde746.plezy.AndroidRuntimeDiagnostics
+import com.edde746.plezy.TvPlaybackResumeGuard
 import com.edde746.plezy.libass.media.AssHandler
 import com.edde746.plezy.libass.media.parser.AssSubtitleParserFactory
 import com.edde746.plezy.libass.media.widget.AssSubtitleSurfaceView
@@ -362,6 +363,7 @@ class ExoPlayerCore(private val activity: Activity) :
   private var assSyncFrameCount = 0L
 
   // Audio focus
+  private val resumeGuard = TvPlaybackResumeGuard(activity)
   private var audioFocusManager: AudioFocusManager? = null
 
   // Track state for event emission
@@ -603,7 +605,7 @@ class ExoPlayerCore(private val activity: Activity) :
         context = activity,
         handler = handler,
         onPause = { if (isInitialized) exoPlayer?.pause() },
-        onResume = { if (isInitialized) exoPlayer?.play() },
+        onResume = { if (isInitialized && resumeGuard.permitsAutomaticResume()) exoPlayer?.play() },
         isPaused = { exoPlayer?.isPlaying != true },
         log = { emitLog("debug", "audio", it) }
       )
@@ -3413,6 +3415,8 @@ class ExoPlayerCore(private val activity: Activity) :
     resumeStallRecoveryCount = 0
     loggedResumeStallCap = false
 
+    resumeGuard.recordPlayIntent(autoPlay)
+
     // Reset FPS detection for new content
     detectedFrameRate = -1f
     this.contentFrameRate = contentFrameRate
@@ -3788,16 +3792,19 @@ class ExoPlayerCore(private val activity: Activity) :
   }
 
   fun play() {
+    resumeGuard.recordPlayIntent(true)
     pendingPlayWhenReady = null
     exoPlayer?.play()
   }
 
   fun pause() {
+    resumeGuard.recordPlayIntent(false)
     pendingPlayWhenReady = null
     exoPlayer?.pause()
   }
 
   fun stop() {
+    resumeGuard.recordPlayIntent(false)
     stopFrameWatchdog()
     cancelDecoderHangCheck()
     cancelResumeStallWatchdog()

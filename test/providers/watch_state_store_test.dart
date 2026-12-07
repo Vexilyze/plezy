@@ -49,6 +49,42 @@ final _episode = testMediaItem(
 );
 
 void main() {
+  test('discard removes the exact optimistic revision and blocks delayed rehydration', () async {
+    final store = WatchStateStore();
+    addTearDown(store.dispose);
+    final id = WatchPatchId.offlineAction(profileId: 'p1', rowId: 7, revision: 100);
+    final hydrated = HydratedWatchStatePatch(
+      globalKey: 'jf-machine:episode-1',
+      patch: const WatchStateSnapshot(hasViewOffsetMs: true, viewOffsetMs: 10000),
+      updatedAt: 100,
+      order: 7,
+      patchId: id,
+    );
+    store.setHydratedPatches([hydrated]);
+    WatchStateNotifier().notifyProgress(item: _episode, viewOffset: 10000, duration: 100000, patchId: id);
+    await Future<void>.delayed(Duration.zero);
+    expect(store.apply(_episode).viewOffsetMs, 10000);
+    WatchPatchDiscardNotifier().discard(id);
+    await Future<void>.delayed(Duration.zero);
+    store.setHydratedPatches([hydrated]); // query that began before the queue deletion
+    WatchStateNotifier().notifyProgress(item: _episode, viewOffset: 10000, duration: 100000, patchId: id);
+    await Future<void>.delayed(Duration.zero);
+    expect(store.patchForItem(_episode), isNull);
+  });
+
+  test('discarding an old revision preserves a newer same-item local overlay', () async {
+    final store = WatchStateStore();
+    addTearDown(store.dispose);
+    final oldId = WatchPatchId.offlineAction(profileId: 'p1', rowId: 7, revision: 100);
+    final newerId = WatchPatchId.offlineAction(profileId: 'p1', rowId: 7, revision: 101);
+    WatchStateNotifier().notifyProgress(item: _episode, viewOffset: 10000, duration: 100000, patchId: oldId);
+    WatchStateNotifier().notifyProgress(item: _episode, viewOffset: 80000, duration: 100000, patchId: newerId);
+    await Future<void>.delayed(Duration.zero);
+    WatchPatchDiscardNotifier().discard(oldId);
+    await Future<void>.delayed(Duration.zero);
+    expect(store.apply(_episode).viewOffsetMs, 80000);
+  });
+
   test('removed from continue watching does not replace an existing watched patch', () async {
     final provider = WatchStateStore();
     addTearDown(provider.dispose);

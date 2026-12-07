@@ -2,8 +2,32 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:plezy/screens/video_player/sleep_timer_completion.dart';
+import 'package:plezy/services/sleep_timer_service.dart';
 
 void main() {
+  test('standby while final progress is pending invalidates sleep even after wake', () async {
+    final timer = SleepTimerService.withClock(DateTime.now);
+    timer.armEndOfVideo();
+    final revision = timer.revision;
+    final saved = Completer<void>();
+    var sleeps = 0;
+    final completion = completeSleepTimerPlayback(
+      isCurrent: () => timer.revision == revision,
+      pause: () async {},
+      releaseWakelock: () async {},
+      finalizeProgress: () => saved.future,
+      shouldSleep: () => true,
+      sleep: () async => sleeps++,
+    );
+    await Future<void>.delayed(Duration.zero);
+    timer.cancelForStandby();
+    saved.complete();
+    await completion;
+    expect(sleeps, 0);
+    expect(timer.isActive, isFalse);
+    timer.dispose();
+  });
+
   test('sleep waits for pause, wakelock release, and the final progress write', () async {
     final writes = Completer<void>();
     final events = <String>[];

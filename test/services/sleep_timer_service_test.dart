@@ -4,6 +4,58 @@ import 'package:plezy/services/sleep_timer_service.dart';
 
 // Timer ticks and wall-clock arithmetic advance together in an isolated service.
 void main() {
+  test('retiring an old playback owner cannot cancel its successor timer', () {
+    final timer = SleepTimerService.withClock(DateTime.now);
+    final outgoing = Object();
+    final successor = Object();
+    timer.bindPlayback(owner: outgoing, onComplete: () {});
+    timer.armEndOfVideo();
+    timer.bindPlayback(owner: successor, onComplete: () {});
+    timer.cancelForPlaybackOwner(outgoing);
+    expect(timer.isEndOfVideoMode, isTrue);
+    timer.cancelForPlaybackOwner(successor);
+    expect(timer.isActive, isFalse);
+    timer.dispose();
+  });
+
+  test('standby clears countdown, prompt and retained restarts without detaching playback', () {
+    fakeAsync((async) {
+      final epoch = DateTime.utc(2026, 12, 7);
+      final service = SleepTimerService.withClock(() => epoch.add(async.elapsed));
+      final owner = Object();
+      var completed = 0;
+      service.bindPlayback(owner: owner, onComplete: () => completed++);
+      service.startTimer(const Duration(seconds: 1));
+      async.elapse(const Duration(seconds: 1));
+      expect(service.hasPendingPrompt, isTrue);
+      service.unbindPlayback(owner);
+      final revision = service.revision;
+      service.cancelForStandby();
+      expect(service.revision, greaterThan(revision));
+      expect(service.hasPendingPrompt, isFalse);
+      expect(service.originalDuration, isNull);
+      service.bindPlayback(owner: owner, onComplete: () => completed++);
+      service.completePrompt();
+      service.restartTimer();
+      service.restartIfNeeded();
+      async.elapse(const Duration(hours: 1));
+      expect(service.isActive, isFalse);
+      expect(completed, 0);
+
+      service.armEndOfVideo();
+      service.cancelForStandby();
+      service.notifyVideoCompleted();
+      expect(completed, 0);
+
+      // A newly selected timer after wake still targets the current player.
+      service.armEndOfVideo();
+      service.notifyVideoCompleted();
+      expect(completed, 1);
+      service.dispose();
+      async.flushMicrotasks();
+    });
+  });
+
   test('only an unanswered prompt completes; Keep Watching, Cancel, and manual Pause cannot complete it', () {
     fakeAsync((async) {
       final epoch = DateTime.utc(2026, 7, 20, 12);

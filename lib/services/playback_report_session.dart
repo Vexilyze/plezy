@@ -89,12 +89,24 @@ class PlaybackReportSession {
   Future<void>? _pumpFuture;
   Future<void>? _stopFuture;
   bool _resetAfterStopRequested = false;
+  bool _retired = false;
 
   bool get isIdle => _state == _PlaybackReportState.idle;
 
   bool get isStopped => _state == _PlaybackReportState.stopped;
 
+  /// Abandon an obsolete playback session without publishing its old position.
+  /// Requests already handed to the transport may finish, but queued requests,
+  /// delivery callbacks, and later attempts to reopen this session are ignored.
+  void retireWithoutReporting() {
+    _retired = true;
+    _startSnapshot = null;
+    _resetAfterStopRequested = false;
+    _discardPendingProgress();
+  }
+
   void resetAfterStop() {
+    if (_retired) return;
     if (_state == _PlaybackReportState.stopping) {
       _resetAfterStopRequested = true;
       return;
@@ -115,6 +127,7 @@ class PlaybackReportSession {
       _state == _PlaybackReportState.stopped;
 
   Future<bool> report(PlaybackReportSnapshot snapshot) {
+    if (_retired) return Future.value(false);
     return snapshot.isStopped ? _reportStopped(snapshot) : _reportProgress(snapshot);
   }
 
@@ -127,7 +140,7 @@ class PlaybackReportSession {
       case _PlaybackReportState.idle:
         _state = _PlaybackReportState.starting;
         _startSnapshot = snapshot;
-        return _ensurePump().then((_) => true);
+        return _ensurePump().then((_) => !_retired);
       case _PlaybackReportState.starting:
         // A duplicate playing heartbeat during startup does not need an
         // immediate progress ping; a state change (playing -> paused) does.
@@ -135,7 +148,7 @@ class PlaybackReportSession {
           return _setPendingProgress(snapshot);
         }
         final pump = _pumpFuture;
-        return (pump ?? Future<void>.value()).then((_) => true);
+        return (pump ?? Future<void>.value()).then((_) => !_retired);
       case _PlaybackReportState.started:
         final pending = _setPendingProgress(snapshot);
         _ensurePump();
@@ -160,7 +173,7 @@ class PlaybackReportSession {
     _discardPendingProgress();
     final stopFuture = _runStop(snapshot);
     _stopFuture = stopFuture;
-    return stopFuture.then((_) => true);
+    return stopFuture.then((_) => !_retired);
   }
 
   Future<void> _ensurePump() {
@@ -185,13 +198,14 @@ class PlaybackReportSession {
       final start = _startSnapshot;
       if (start != null) {
         await _sendStarted(start);
+        if (_retired) return;
         _startSnapshot = null;
         if (_state == _PlaybackReportState.starting) {
           _state = _PlaybackReportState.started;
         }
       }
 
-      while (_state == _PlaybackReportState.started) {
+      while (!_retired && _state == _PlaybackReportState.started) {
         final progress = _pendingProgress;
         if (progress == null) break;
         _pendingProgress = null;
@@ -224,6 +238,7 @@ class PlaybackReportSession {
           // must not prevent the final stopped position from being reported.
         }
       }
+      if (_retired) return;
       await _sendStopped(snapshot);
       stopSucceeded = true;
     } finally {
@@ -256,6 +271,7 @@ class PlaybackReportSession {
 
   Future<void> _sendStarted(PlaybackReportSnapshot snapshot) async {
     final selection = await snapshot.resolveStreamSelection();
+    if (_retired) return;
     await client.reportPlaybackStarted(
       itemId: itemId,
       position: snapshot.position,
@@ -267,12 +283,12 @@ class PlaybackReportSession {
       audioStreamIndex: selection.audioStreamIndex,
       subtitleStreamIndex: selection.subtitleStreamIndex,
     );
-    onDelivered?.call(snapshot);
+    if (!_retired) onDelivered?.call(snapshot);
   }
 
   Future<bool> _sendProgress(PlaybackReportSnapshot snapshot) async {
     final selection = await snapshot.resolveStreamSelection();
-    if (_state != _PlaybackReportState.started) return false;
+    if (_retired || _state != _PlaybackReportState.started) return false;
     await client.reportPlaybackProgress(
       itemId: itemId,
       position: snapshot.position,
@@ -285,12 +301,14 @@ class PlaybackReportSession {
       audioStreamIndex: selection.audioStreamIndex,
       subtitleStreamIndex: selection.subtitleStreamIndex,
     );
+    if (_retired) return false;
     onDelivered?.call(snapshot);
     return true;
   }
 
   Future<void> _sendStopped(PlaybackReportSnapshot snapshot) async {
     final selection = await snapshot.resolveStreamSelection();
+    if (_retired) return;
     await client.reportPlaybackStopped(
       itemId: itemId,
       position: snapshot.position,
@@ -302,6 +320,6 @@ class PlaybackReportSession {
       subtitleStreamIndex: selection.subtitleStreamIndex,
       report: snapshot.report,
     );
-    onDelivered?.call(snapshot);
+    if (!_retired) onDelivered?.call(snapshot);
   }
 }

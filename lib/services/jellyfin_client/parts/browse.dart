@@ -863,7 +863,9 @@ mixin _JellyfinBrowseMethods on _JellyfinClientInternals {
     return fetchItem(id);
   }
 
-  Future<MediaItem?> _fetchItemOnce(String id) async {
+  Future<MediaItem?> fetchFreshWatchState(String itemId) => _fetchItemOnce(itemId, allowCacheFallback: false);
+
+  Future<MediaItem?> _fetchItemOnce(String id, {bool allowCacheFallback = true}) async {
     final endpoint = '/Users/${_segment(connection.userId)}/Items/${_segment(id)}';
     // Contract:
     //   - 200 with parseable Map → MediaItem
@@ -876,6 +878,7 @@ mixin _JellyfinBrowseMethods on _JellyfinClientInternals {
     //   - Pure transport errors (no HTTP response) → fall back to cached row
     //     when present, otherwise rethrow.
     if (isOfflineMode) {
+      if (!allowCacheFallback) return null;
       final cached = await cache.get(ServerId(cacheServerId), endpoint);
       if (cached is Map<String, dynamic>) return _mapItem(cached);
       return null;
@@ -893,6 +896,7 @@ mixin _JellyfinBrowseMethods on _JellyfinClientInternals {
       return _mapItem(data);
     } on MediaServerHttpException catch (e) {
       if (e.statusCode == 404) return null;
+      if (!allowCacheFallback) rethrow;
       // An answered request (401/403/5xx) or a client-side cancellation must
       // surface as-is. Pure transport failures (dead socket, DNS, connect
       // timeout) carry no status code — and the HTTP layer wraps them into
@@ -904,6 +908,7 @@ mixin _JellyfinBrowseMethods on _JellyfinClientInternals {
       if (cached != null) return cached;
       rethrow;
     } catch (e) {
+      if (!allowCacheFallback) rethrow;
       // Non-HTTP failure while handling the response (e.g. mapping). Same
       // best-effort fallback before surfacing.
       appLogger.w('JellyfinClient.fetchItem network call failed', error: e);

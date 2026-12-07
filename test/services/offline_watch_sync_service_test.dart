@@ -14,12 +14,14 @@ import 'package:plezy/media/media_item.dart';
 import 'package:plezy/media/media_kind.dart';
 import 'package:plezy/media/media_server_client.dart';
 import 'package:plezy/media/playback_report_metadata.dart';
+import 'package:plezy/providers/watch_state_store.dart';
 import 'package:plezy/services/jellyfin_api_cache.dart';
 import 'package:plezy/services/jellyfin_client.dart';
 import 'package:plezy/services/multi_server_manager.dart';
 import 'package:plezy/services/offline_mode_source.dart';
 import 'package:plezy/services/offline_watch_sync_service.dart';
 import 'package:plezy/services/plex_client.dart';
+import 'package:plezy/services/watch_state_resolver.dart';
 import 'package:plezy/utils/active_client_scope.dart';
 import 'package:plezy/utils/watch_state_notifier.dart';
 
@@ -125,6 +127,22 @@ class _ScopedRecordingMediaClient extends _RecordingMediaClient implements Scope
   final String scopedServerId;
 }
 
+class _FreshRecordingMediaClient extends _RecordingMediaClient implements FreshWatchStateClient {
+  _FreshRecordingMediaClient() : super(serverId: ServerId('srv'), backend: MediaBackend.plex);
+  late Future<MediaItem?> Function() readFresh;
+  int freshReads = 0;
+  final unwatched = <String>[];
+
+  @override
+  Future<MediaItem?> fetchFreshWatchState(String itemId) {
+    freshReads++;
+    return readFresh();
+  }
+
+  @override
+  Future<void> markUnwatched(MediaItem item) async => unwatched.add(item.id);
+}
+
 class _RecordingPlexClient extends _RecordingMediaClient implements PlexClient, ScopedMediaServerClient {
   _RecordingPlexClient({required super.serverId, required String profileId})
     : profileScopeId = buildPlexProfileScopeId(serverId: serverId, profileId: profileId),
@@ -167,6 +185,190 @@ JellyfinConnection _jellyfinConnection(String userId) => testJellyfinConnection(
 
 void main() {
   setUp(resetSharedPreferencesForTest);
+
+  group('queued automatic progress superseded on another device', () {
+    test('MediaBrowser conflict read uses the queued user scope even after the active user changes', () async {
+      final (svc: svc, db: db, mgr: mgr) = _makeService();
+      svc.setActiveProfileId('p1');
+      var later = DateTime.now();
+      final requests = <String>[];
+      JellyfinClient clientFor(String user) => JellyfinClient.forTesting(
+        connection: _jellyfinConnection(user),
+        httpClient: MockClient((request) async {
+          requests.add('${request.method} ${request.url.path}');
+          return http.Response(
+            '{"Id":"item-1","Type":"Movie","Name":"Movie","UserData":'
+            '{"LastPlayedDate":"${later.toUtc().toIso8601String()}","PlaybackPositionTicks":700000000}}',
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }),
+      );
+      final userA = clientFor('user-a');
+      final userB = clientFor('user-b');
+      addTearDown(userA.close);
+      addTearDown(userB.close);
+      mgr.debugRegisterJellyfinClientForTesting(userA);
+      final queued = await svc.queueProgressUpdate(
+        serverId: ServerId('jf-machine'),
+        itemId: 'item-1',
+        viewOffset: 20000,
+        duration: 100000,
+      );
+      later = DateTime.fromMillisecondsSinceEpoch(queued.revision + 5000);
+      mgr.debugRegisterJellyfinClientForTesting(userB, online: false);
+      await svc.syncPendingItems();
+      expect(requests, ['GET /Users/user-a/Items/item-1']);
+      expect(await db.getPendingWatchActions(), isEmpty);
+      final cached = await userA.cache.get(ServerId(userA.cacheServerId), '/Users/user-a/Items/item-1');
+      expect((cached?['UserData'] as Map?)?['PlaybackPositionTicks'], 700000000);
+    });
+
+    for (final completedLocally in [false, true]) {
+      for (final watchedOnServer in [false, true]) {
+        test(
+          'newer server ${watchedOnServer ? "watched" : "resume"} supersedes local completion=$completedLocally',
+          () async {
+            final (svc: svc, db: db, mgr: mgr) = _makeService();
+            svc.setActiveProfileId('p1');
+            final client = _FreshRecordingMediaClient();
+            mgr.debugRegisterClientForTesting(client);
+            final queued = await svc.queueProgressUpdate(
+              serverId: client.serverId,
+              itemId: '42',
+              viewOffset: completedLocally ? 99000 : 20000,
+              duration: 100000,
+            );
+            final patchId = WatchPatchId.offlineAction(profileId: 'p1', rowId: queued.rowId, revision: queued.revision);
+            final store = WatchStateStore()..setActiveProfileId('p1');
+            addTearDown(store.dispose);
+            store.setHydratedPatches([
+              HydratedWatchStatePatch(
+                globalKey: 'srv:42',
+                patch: WatchStateSnapshot(isWatched: completedLocally, hasViewOffsetMs: true, viewOffsetMs: 20000),
+                updatedAt: queued.revision,
+                order: queued.rowId,
+                patchId: patchId,
+              ),
+            ]);
+            final fresh = testMediaItem(
+              id: '42',
+              serverId: 'srv',
+              viewCount: watchedOnServer ? 1 : 0,
+              viewOffsetMs: watchedOnServer ? 0 : 70000,
+            ).copyWith(lastViewedAt: queued.revision ~/ 1000 + 2);
+            client.readFresh = () async => fresh;
+            await svc.syncPendingItems();
+            await Future<void>.delayed(Duration.zero);
+            expect(await db.getPendingWatchActions(), isEmpty);
+            expect(client.started, isEmpty);
+            expect(client.stopped, isEmpty);
+            expect(client.watched, isEmpty);
+            expect(store.apply(fresh).viewOffsetMs, fresh.viewOffsetMs);
+            expect(store.apply(fresh).viewCount, fresh.viewCount);
+          },
+        );
+      }
+    }
+
+    for (final evidence in ['missing', 'older', 'failed']) {
+      test('genuine offline progress still syncs when fresh evidence is $evidence', () async {
+        final (svc: svc, db: db, mgr: mgr) = _makeService();
+        svc.setActiveProfileId('p1');
+        final client = _FreshRecordingMediaClient();
+        mgr.debugRegisterClientForTesting(client);
+        final queued = await svc.queueProgressUpdate(
+          serverId: client.serverId,
+          itemId: '42',
+          viewOffset: 50000,
+          duration: 100000,
+        );
+        client.readFresh = () async {
+          if (evidence == 'failed') throw StateError('server did not answer');
+          return testMediaItem(
+            id: '42',
+            serverId: 'srv',
+          ).copyWith(lastViewedAt: evidence == 'older' ? queued.revision ~/ 1000 : null);
+        };
+        await svc.syncPendingItems();
+        expect(client.stopped.single.positionMs, 50000);
+        expect(await db.getPendingWatchActions(), isEmpty);
+      });
+    }
+
+    test('manual watch and unwatch remain explicit choices, without a fresh-state conflict read', () async {
+      final (svc: svc, db: _, mgr: mgr) = _makeService();
+      svc.setActiveProfileId('p1');
+      final client = _FreshRecordingMediaClient();
+      mgr.debugRegisterClientForTesting(client);
+      await svc.queueMarkWatched(serverId: client.serverId, itemId: 'watched');
+      await svc.queueMarkUnwatched(serverId: client.serverId, itemId: 'unwatched');
+      await svc.syncPendingItems();
+      expect(client.freshReads, 0);
+      expect(client.watched, ['watched']);
+      expect(client.unwatched, ['unwatched']);
+    });
+
+    test('a newer revision queued during the fresh read survives without replaying the old snapshot', () async {
+      final (svc: svc, db: db, mgr: mgr) = _makeService();
+      svc.setActiveProfileId('p1');
+      final client = _FreshRecordingMediaClient();
+      mgr.debugRegisterClientForTesting(client);
+      final old = await svc.queueProgressUpdate(
+        serverId: client.serverId,
+        itemId: '42',
+        viewOffset: 20000,
+        duration: 100000,
+      );
+      client.readFresh = () async {
+        await svc.queueProgressUpdate(serverId: client.serverId, itemId: '42', viewOffset: 80000, duration: 100000);
+        return testMediaItem(id: '42', serverId: 'srv').copyWith(lastViewedAt: old.revision ~/ 1000 + 2);
+      };
+      await svc.syncPendingItems();
+      final remaining = (await db.getPendingWatchActions()).single;
+      expect(remaining.updatedAt, greaterThan(old.revision));
+      expect(remaining.viewOffset, 80000);
+      expect(client.stopped, isEmpty);
+    });
+
+    test('a profile switch while checking the server preserves the old profile queue', () async {
+      final (svc: svc, db: db, mgr: mgr) = _makeService();
+      svc.setActiveProfileId('p1');
+      final client = _FreshRecordingMediaClient();
+      mgr.debugRegisterClientForTesting(client);
+      final queued = await svc.queueProgressUpdate(
+        serverId: client.serverId,
+        itemId: '42',
+        viewOffset: 20000,
+        duration: 100000,
+      );
+      client.readFresh = () async {
+        svc.setActiveProfileId('p2');
+        svc.setActiveProfileId('p1');
+        return testMediaItem(id: '42', serverId: 'srv').copyWith(lastViewedAt: queued.revision ~/ 1000 + 2);
+      };
+      await svc.syncPendingItems();
+      expect(await db.getPendingWatchActions(), hasLength(1));
+      expect(client.stopped, isEmpty);
+    });
+
+    test('MediaBrowser fresh watch-state lookup never turns a cached fallback into conflict evidence', () async {
+      final (svc: _, db: _, mgr: _) = _makeService();
+      final client = JellyfinClient.forTesting(
+        connection: _jellyfinConnection('user-a'),
+        httpClient: MockClient((request) async => throw http.ClientException('offline')),
+      );
+      addTearDown(client.close);
+      await client.cache.put(ServerId(client.cacheServerId), '/Users/user-a/Items/item-1', {
+        'Id': 'item-1',
+        'Type': 'Movie',
+        'Name': 'Cached movie',
+        'UserData': {'LastPlayedDate': '2026-12-07T12:00:00Z', 'PlaybackPositionTicks': 700000000},
+      });
+      await expectLater(client.fetchFreshWatchState('item-1'), throwsA(isA<Exception>()));
+      expect((await client.fetchItem('item-1'))?.viewOffsetMs, 70000);
+    });
+  });
 
   group('initial state', () {
     test('a freshly constructed service is not syncing and has no pending count', () async {

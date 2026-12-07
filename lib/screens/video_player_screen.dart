@@ -75,6 +75,7 @@ import '../services/scoped_player_prefs.dart';
 import '../services/settings_service.dart';
 import '../services/sleep_timer_service.dart';
 import '../services/tv_sleep_service.dart';
+import '../services/tv_power_service.dart';
 import 'video_player/sleep_timer_completion.dart';
 import '../services/subtitle_preference.dart';
 import '../services/track_manager.dart';
@@ -120,6 +121,7 @@ import 'video_player/live_tv_session_args.dart';
 import 'video_player/live_tv_session_state.dart';
 import 'video_player/tv_background_suspend_policy.dart';
 import 'video_player/tv_background_suspend_state.dart';
+import 'video_player/tv_stale_session.dart';
 import 'video_player/visual_effects_controller.dart';
 import 'video_player/widgets/player_prompt_overlays.dart';
 import '../widgets/overlay_sheet.dart';
@@ -553,7 +555,16 @@ class VideoPlayerScreenState extends State<VideoPlayerScreen>
 
   static String? get activeGlobalKey => _activeRouteGuard.activeGlobalKey;
 
-  static bool isNavigationActive(VideoPlayerLaunchIdentity identity) => _activeRouteGuard.blocks(identity);
+  static bool isNavigationActive(VideoPlayerLaunchIdentity identity) {
+    final owner = _activeRouteGuard.owner;
+    if (owner is VideoPlayerScreenState) {
+      // Android may deliver the launch intent before its resumed callback.
+      // Yesterday's same item must not suppress this explicit new launch.
+      if (!owner._shouldSkipForPip && owner._retireExpiredTvSession()) return false;
+      if (owner._tvStaleSession.expired) return false;
+    }
+    return _activeRouteGuard.blocks(identity);
+  }
 
   /// Whether the active player keeps the session on screen in Picture in
   /// Picture if the app is backgrounded now. The resume profile prompt reads
@@ -969,6 +980,14 @@ class VideoPlayerScreenState extends State<VideoPlayerScreen>
   /// (assistant overlay, HDMI-CEC events) so quick app switches don't churn
   /// codecs.
   final TvBackgroundSuspendState _tvSuspend = TvBackgroundSuspendState();
+  TvStaleSession _tvStaleSession = TvStaleSession();
+  StreamSubscription<TvPowerState>? _tvPowerSubscription;
+  bool _tvResumeCheckPending = false;
+  PlaybackProgressTracker? _tvBackgroundTracker;
+  Future<void>? _tvBackgroundReport;
+  bool get _usesTvStaleSession => defaultTargetPlatform == TargetPlatform.android && PlatformDetector.isTV();
+  bool get _tvPlaybackHeld => _usesTvStaleSession && (_tvStaleSession.isAway || _tvResumeCheckPending);
+  bool get _playbackHeld => _playbackHeldForProfileSelection || _tvPlaybackHeld;
 
   /// The item a TV background suspend released; its restore reloads only that
   /// item, never one the viewer moved to while the suspend was settling.
@@ -1010,7 +1029,7 @@ class VideoPlayerScreenState extends State<VideoPlayerScreen>
     hasLiveSeekWindow: () => _live.captureBuffer != null,
     hasNextLiveChannel: () => _hasNextChannel,
     hasPreviousLiveChannel: () => _hasPreviousChannel,
-    isPlaybackHeld: () => _playbackHeldForProfileSelection,
+    isPlaybackHeld: () => _playbackHeld,
     shouldSkipForPip: () => _shouldSkipForPip,
     isPlayerInitialized: () => _isPlayerInitialized,
     metadata: () => _currentMetadata,
@@ -1225,19 +1244,19 @@ class VideoPlayerScreenState extends State<VideoPlayerScreen>
   }
 
   Future<void> _playWithPlaybackIntent(Player currentPlayer) {
-    _sleepCompletionGeneration++;
-    _resumeProgressAfterSleepTimer();
     if (_shuttingDown) return Future<void>.value();
     if (!automotivePlaybackAllowedNow()) {
       _playbackIntentShouldPlay = false;
       appLogger.d('Playback blocked while Android Automotive app is not resumed');
       return Future<void>.value();
     }
-    if (_playbackHeldForProfileSelection) {
+    if (_playbackHeld) {
       _playbackIntentShouldPlay = false;
-      appLogger.d('Playback held while the profile picker covers the player');
+      appLogger.d('Playback held during profile selection or TV background return');
       return Future<void>.value();
     }
+    _sleepCompletionGeneration++;
+    _resumeProgressAfterSleepTimer();
     _playbackIntentShouldPlay = true;
     if (widget.isLive && _live.retryFailed) {
       return _retryLiveStreamForPlayIntent();
@@ -1257,17 +1276,17 @@ class VideoPlayerScreenState extends State<VideoPlayerScreen>
   }
 
   Future<void> _playOrPauseWithPlaybackIntent(Player currentPlayer) {
-    _sleepCompletionGeneration++;
-    _resumeProgressAfterSleepTimer();
     if (_shuttingDown) return Future<void>.value();
     if (!automotivePlaybackAllowedNow()) {
       appLogger.d('Play/pause requested while Android Automotive app is not resumed; keeping playback paused');
       return _pauseWithPlaybackIntent(currentPlayer);
     }
-    if (_playbackHeldForProfileSelection) {
-      appLogger.d('Play/pause requested while the profile picker covers the player; keeping playback paused');
+    if (_playbackHeld) {
+      appLogger.d('Play/pause held during profile selection or TV background return');
       return _pauseWithPlaybackIntent(currentPlayer);
     }
+    _sleepCompletionGeneration++;
+    _resumeProgressAfterSleepTimer();
     if (widget.isLive && _live.retryFailed) {
       return _playWithPlaybackIntent(currentPlayer);
     }
@@ -1305,6 +1324,15 @@ class VideoPlayerScreenState extends State<VideoPlayerScreen>
   Future<void> debugHoldPlaybackForDisplaySwitchForTesting(Duration delay) =>
       _holdPlaybackForDisplaySwitch(player!, delay);
 
+  @visibleForTesting
+  void debugSetTvSessionClockForTesting(DateTime Function() now) => _tvStaleSession = TvStaleSession(now: now);
+
+  @visibleForTesting
+  void debugHandleTvPowerForTesting(TvPowerState state) => _handleTvPowerState(state);
+
+  @visibleForTesting
+  bool get debugTvSessionExpiredForTesting => _tvStaleSession.expired;
+
   /// The TV background suspend otherwise fires only from its Android TV grace
   /// timer; the restore then runs from the ordinary resume path.
   @visibleForTesting
@@ -1330,6 +1358,9 @@ class VideoPlayerScreenState extends State<VideoPlayerScreen>
 
   @visibleForTesting
   bool get debugPlayNextPromptVisibleForTesting => _episode.showPlayNextDialog;
+
+  @visibleForTesting
+  bool get debugStillWatchingPromptVisibleForTesting => _showStillWatchingPrompt;
 
   @visibleForTesting
   int get debugAutoPlayCountdownForTesting => _episode.autoPlayCountdown.value;
@@ -1539,6 +1570,12 @@ class VideoPlayerScreenState extends State<VideoPlayerScreen>
     }
 
     WidgetsBinding.instance.addObserver(this);
+    if (_usesTvStaleSession) {
+      final power = TvPowerService.instance;
+      _tvPowerSubscription = power.events.listen(_handleTvPowerState);
+      power.ensureStarted();
+      _handleTvPowerState(power.state);
+    }
     if (PlatformDetector.isAutomotive()) {
       // Driving normally reaches this screen as a lifecycle event, because the
       // system puts its blocking activity over a non-distraction-optimized app.
@@ -1555,6 +1592,7 @@ class VideoPlayerScreenState extends State<VideoPlayerScreen>
     _sleepTimerSubscription = SleepTimerService().onPrompt.listen((_) {
       if (mounted && SleepTimerService().hasPendingPrompt) _showStillWatchingDialog();
     });
+    SleepTimerService().addListener(_handleSleepTimerChanged);
 
     if (PlatformDetector.isAutomotive()) {
       unawaited(_startPlayerInitializationOnceVehicleAnswers());
@@ -1627,6 +1665,15 @@ class VideoPlayerScreenState extends State<VideoPlayerScreen>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     super.didChangeAppLifecycleState(state);
     if (_shuttingDown) return;
+
+    if (_usesTvStaleSession && !_shouldSkipForPip) {
+      if (state == AppLifecycleState.hidden || state == AppLifecycleState.paused) {
+        _beginTvAbsence();
+      } else if (state == AppLifecycleState.resumed) {
+        _tvResumeCheckPending = true;
+        _retireExpiredTvSession();
+      }
+    }
 
     switch (state) {
       case AppLifecycleState.inactive:
@@ -2333,13 +2380,13 @@ class VideoPlayerScreenState extends State<VideoPlayerScreen>
   /// The returned future completes once navigation has been attempted. Accept
   /// once: the entry guard below only admits an exit that can remove its own
   /// route, and [_removePlayerRoute] removes it whatever ends up on top (#2290).
-  Future<void> _exitPlayerRoute({required bool navigateHome, bool stop = false}) {
+  Future<void> _exitPlayerRoute({required bool navigateHome, bool stop = false, bool allowCovered = false}) {
     final existing = _routeExitOperation;
     if (existing != null) return existing;
     if (!mounted) return Future<void>.value();
     final navigator = Navigator.of(context);
     final route = ModalRoute.of(context);
-    if (!navigator.canPop() || route == null || !route.isCurrent) return Future<void>.value();
+    if (!navigator.canPop() || route == null || (!route.isCurrent && !allowCovered)) return Future<void>.value();
 
     final completer = Completer<void>();
     _routeExitOperation = completer.future;
@@ -2522,6 +2569,7 @@ class VideoPlayerScreenState extends State<VideoPlayerScreen>
 
     _scrubPreviewSource?.dispose();
 
+    SleepTimerService().removeListener(_handleSleepTimerChanged);
     SleepTimerService().unbindPlayback(this);
 
     // Teardown scope: every subscription the screen ever owns, including the
@@ -2539,6 +2587,7 @@ class VideoPlayerScreenState extends State<VideoPlayerScreen>
 
     _episode.dispose();
     _tvSuspend.dispose();
+    _tvPowerSubscription?.cancel();
 
     _stillWatchingTimer?.cancel();
     _stillWatchingCountdown.dispose();
@@ -3004,6 +3053,7 @@ class VideoPlayerScreenState extends State<VideoPlayerScreen>
     if (remoteCancellation != null) cancellations.add(remoteCancellation);
     final sleepCancellation = _sleepTimerSubscription?.cancel();
     if (sleepCancellation != null) cancellations.add(sleepCancellation);
+    SleepTimerService().removeListener(_handleSleepTimerChanged);
 
     final currentPlayer = player;
     // The tracker snapshots duration, tracks, identity and position before
@@ -3031,6 +3081,7 @@ class VideoPlayerScreenState extends State<VideoPlayerScreen>
       _stopLiveTimelineUpdates();
       return _sendLiveTimeline('stopped');
     }
+    if (_tvStaleSession.expired) return Future<void>.value();
 
     final tracker = _progressTracker;
     if (tracker == null) return Future<void>.value();

@@ -1048,6 +1048,12 @@ abstract interface class MediaDeletionPermissionClient {
   Future<bool?> fetchDeletePermission(MediaItem item);
 }
 
+/// Optional authoritative read before replaying queued automatic progress.
+/// A cached fallback cannot prove that another device watched more recently.
+abstract interface class FreshWatchStateClient {
+  Future<MediaItem?> fetchFreshWatchState(String itemId);
+}
+
 /// Bounds how old a cached metadata row may be to be served without a network
 /// round trip on playback start. Sized to cover the detail-screen-visit →
 /// play-tap gap while keeping stale-file risk (replaced/deleted media parts)

@@ -489,6 +489,7 @@ class OfflineWatchSyncService extends ChangeNotifier with DisposableChangeNotifi
     try {
       await _adoptLegacyWatchActionsForActiveProfile();
       final profileId = _activeProfileId;
+      final profileGeneration = _profileGeneration;
       if (profileId == null || profileId.isEmpty) {
         // No active profile: dropping the filter would replay EVERY
         // profile's queued actions through whatever clients happen to be
@@ -507,7 +508,7 @@ class OfflineWatchSyncService extends ChangeNotifier with DisposableChangeNotifi
 
       for (final action in pendingActions) {
         if (_backgroundSyncStopped) return;
-        if (_activeProfileId != profileId) {
+        if (_profileGeneration != profileGeneration) {
           // A profile switch mid-loop rebinds server clients to the NEW
           // user's tokens under the same server ids — replaying the rest
           // would write this profile's watch history to another account.
@@ -525,6 +526,21 @@ class OfflineWatchSyncService extends ChangeNotifier with DisposableChangeNotifi
 
         final synced = await _withOnlineClientForAction(action, (client, clientScopeId) async {
           try {
+            final serverItem = await _newerServerWatchState(client, action);
+            if (_backgroundSyncStopped || _profileGeneration != profileGeneration) return;
+            if (serverItem != null) {
+              final deleted = await _database.deleteWatchActionIfUnchanged(action.id, action.updatedAt);
+              if (deleted) {
+                WatchPatchDiscardNotifier().discard(
+                  WatchPatchId.offlineAction(profileId: action.profileId, rowId: action.id, revision: action.updatedAt),
+                );
+                appLogger.d('Discarded superseded automatic progress ${action.id} revision ${action.updatedAt}');
+                onWatchStatesRefreshed?.call();
+              }
+              // Even if a newer local revision won the delete race, never
+              // send this old snapshot. The next pass owns that newer row.
+              return;
+            }
             final result = await _syncAction(client, action, clientScopeId: clientScopeId);
             if (!result.persisted) {
               // The write did not land — MediaBrowser drops a stop for a
@@ -557,6 +573,25 @@ class OfflineWatchSyncService extends ChangeNotifier with DisposableChangeNotifi
       _isSyncing = false;
       safeNotifyListeners();
     }
+  }
+
+  Future<MediaItem?> _newerServerWatchState(MediaServerClient client, OfflineWatchProgressItem action) async {
+    if (action.actionType != OfflineActionType.progress.id || client is! FreshWatchStateClient) return null;
+    try {
+      final item = await (client as FreshWatchStateClient).fetchFreshWatchState(action.ratingKey);
+      final lastViewedAt = item?.lastViewedAt;
+      if (item != null &&
+          item.id == action.ratingKey &&
+          item.serverId == action.serverId &&
+          lastViewedAt != null &&
+          lastViewedAt * 1000 > action.updatedAt) {
+        return item;
+      }
+    } catch (error) {
+      // No positive evidence: preserve the ordinary offline replay contract.
+      appLogger.d('Could not compare queued progress with current server watch state', error: error);
+    }
+    return null;
   }
 
   Future<String?> _clientScopeIdForItem(ServerId serverId, String itemId) async {

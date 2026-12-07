@@ -13,25 +13,48 @@ import android.provider.Settings
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityManager
 import io.flutter.plugin.common.BinaryMessenger
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 
 internal class TvSleepChannel(private val activity: Activity) {
   private var channel: MethodChannel? = null
+  private var powerChannel: EventChannel? = null
+  private var powerMonitor: TvPowerMonitor? = null
 
   fun attach(messenger: BinaryMessenger) {
+    if (isTvDevice()) powerMonitor = TvPowerMonitor.getInstance(activity)
     channel = MethodChannel(messenger, "com.vexilyze/tv_sleep").also {
       it.setMethodCallHandler(::onMethodCall)
+    }
+    powerChannel = EventChannel(messenger, "com.vexilyze/tv_power").also {
+      it.setStreamHandler(object : EventChannel.StreamHandler {
+        override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
+          powerMonitor?.onChanged = { state -> events.success(state) }
+          events.success(powerState())
+        }
+
+        override fun onCancel(arguments: Any?) {
+          powerMonitor?.onChanged = null
+        }
+      })
     }
   }
 
   fun dispose() {
+    powerMonitor?.onChanged = null
+    powerMonitor = null
+    powerChannel?.setStreamHandler(null)
+    powerChannel = null
     channel?.setMethodCallHandler(null)
     channel = null
   }
 
-  private fun isSupported(): Boolean {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return false
+  private fun powerState(): Map<String, Any?> = powerMonitor?.snapshot() ?: mapOf("supported" to false)
+
+  private fun isSupported(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && isTvDevice()
+
+  private fun isTvDevice(): Boolean {
     val pm = activity.packageManager
     if (pm.hasSystemFeature(PackageManager.FEATURE_AUTOMOTIVE)) return false
     val uiMode = activity.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
@@ -53,6 +76,7 @@ internal class TvSleepChannel(private val activity: Activity) {
   private fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
     try {
       when (call.method) {
+        "getPowerState" -> result.success(powerState())
         "getStatus" -> result.success(
           mapOf(
             "supported" to isSupported(),
@@ -71,6 +95,10 @@ internal class TvSleepChannel(private val activity: Activity) {
         "sleep" -> {
           if (!isSupported()) {
             result.success("unsupported")
+            return
+          }
+          if (powerMonitor?.canSleep(call.argument<Number>("expectedStandbyGeneration")?.toLong()) != true) {
+            result.success("cancelled")
             return
           }
           if (!isEnabled() || !TvSleepAccessibilityService.isConnected) {

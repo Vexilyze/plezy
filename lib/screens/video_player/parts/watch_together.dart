@@ -38,10 +38,10 @@ extension _VideoPlayerWatchTogetherMethods on VideoPlayerScreenState {
   bool _watchTogetherOwnsPlaybackRate() => _watchTogetherOwnsPlaybackStart();
 
   /// Without control of a room that drives this player, presses do nothing.
-  bool _canControlPlayback() => !_shuttingDown && (_followedRoom()?.canControl ?? true);
+  bool _canControlPlayback() => !_shuttingDown && !_tvPlaybackHeld && (_followedRoom()?.canControl ?? true);
 
   /// Another item replaces the room's media for everyone: host only.
-  bool _canNavigateMediaItems() => !_shuttingDown && (_followedRoom()?.isHost ?? true);
+  bool _canNavigateMediaItems() => !_shuttingDown && !_tvPlaybackHeld && (_followedRoom()?.isHost ?? true);
 
   /// Registers this screen as the player the room switches and closes.
   void _registerWithWatchTogether() {
@@ -89,7 +89,7 @@ extension _VideoPlayerWatchTogetherMethods on VideoPlayerScreenState {
   PlayerCommands _watchTogetherCommands(Player currentPlayer) => PlayerCommands(
     play: () async {
       if (!automotivePlaybackAllowedNow()) throw StateError('playback is restricted while driving');
-      if (_playbackHeldForProfileSelection) throw StateError('playback is held for profile selection');
+      if (_playbackHeld) throw StateError('playback is held for profile selection');
       await _playWithPlaybackIntent(currentPlayer);
     },
     pause: () => _pauseWithPlaybackIntent(currentPlayer),
@@ -189,7 +189,7 @@ extension _VideoPlayerWatchTogetherMethods on VideoPlayerScreenState {
       };
       // Under the profile picker a press must not start the room for
       // everyone either; the wrappers below keep this player paused.
-      if (play && _playbackHeldForProfileSelection) return _playWithPlaybackIntent(currentPlayer);
+      if (play && _playbackHeld) return _playWithPlaybackIntent(currentPlayer);
       if (play ? room.play() : room.pause()) {
         _playbackIntentShouldPlay = play;
         return Future<void>.value();

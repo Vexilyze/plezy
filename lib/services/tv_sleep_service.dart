@@ -13,7 +13,7 @@ class TvSleepStatus {
   final bool ready;
 }
 
-enum TvSleepResult { requested, permissionRequired, unsupported, failed }
+enum TvSleepResult { requested, cancelled, permissionRequired, unsupported, failed }
 
 /// Android screen lock, authorized by the user's accessibility-service toggle.
 /// It sleeps the Android device; television standby depends on HDMI-CEC.
@@ -51,10 +51,14 @@ class TvSleepService {
     }
   }
 
-  Future<TvSleepResult> sleep() async {
+  Future<TvSleepResult> sleep({int? expectedStandbyGeneration}) async {
     try {
-      return switch (await channel.invokeMethod<String>('sleep')) {
+      return switch (await channel.invokeMethod<String>(
+        'sleep',
+        expectedStandbyGeneration == null ? null : {'expectedStandbyGeneration': expectedStandbyGeneration},
+      )) {
         'requested' => TvSleepResult.requested,
+        'cancelled' => TvSleepResult.cancelled,
         'permissionRequired' => TvSleepResult.permissionRequired,
         'unsupported' => TvSleepResult.unsupported,
         _ => TvSleepResult.failed,

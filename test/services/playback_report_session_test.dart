@@ -54,6 +54,54 @@ PlaybackReportSnapshot _snapshot(
 PlaybackStreamSelection _noStreamSelection() => PlaybackStreamSelection.none;
 
 void main() {
+  for (final state in ['playing', 'stopped']) {
+    test('retirement cancels $state while stream selection is unresolved', () async {
+      final client = _RecordingClient();
+      final delivered = <PlaybackReportSnapshot>[];
+      final session = PlaybackReportSession(client: client, itemId: 'item-1', onDelivered: delivered.add);
+      final selection = Completer<PlaybackStreamSelection>();
+      final pending = session.report(_snapshot(state, resolveStreamSelection: () => selection.future));
+
+      session.retireWithoutReporting();
+      selection.complete(PlaybackStreamSelection.none);
+      expect(await pending, isFalse);
+      session.resetAfterStop();
+      expect(await session.report(_snapshot('playing')), isFalse);
+      expect(await session.report(_snapshot('stopped')), isFalse);
+      expect(client.calls, isEmpty);
+      expect(delivered, isEmpty);
+    });
+  }
+
+  test('retirement discards queued progress and stop behind an already-sent start', () async {
+    final client = _RecordingClient()..startGate = Completer<void>();
+    final delivered = <PlaybackReportSnapshot>[];
+    final session = PlaybackReportSession(client: client, itemId: 'item-1', onDelivered: delivered.add);
+    final start = session.report(_snapshot('playing'));
+    await Future<void>.delayed(Duration.zero);
+    final progress = session.report(_snapshot('paused', positionMs: 2000));
+    final stop = session.report(_snapshot('stopped', positionMs: 3000));
+
+    session.retireWithoutReporting();
+    client.startGate!.complete();
+    expect(await Future.wait([start, progress, stop]), [false, false, false]);
+    expect(client.calls, ['started:1000:null:null:null'], reason: 'an already-sent request cannot be unsent');
+    expect(delivered, isEmpty, reason: 'late delivery must not publish an obsolete watch-state update');
+  });
+
+  test('retirement discards a progress report resolving its stream selection', () async {
+    final client = _RecordingClient();
+    final session = PlaybackReportSession(client: client, itemId: 'item-1');
+    await session.report(_snapshot('playing'));
+    final selection = Completer<PlaybackStreamSelection>();
+    final progress = session.report(_snapshot('paused', resolveStreamSelection: () => selection.future));
+
+    session.retireWithoutReporting();
+    selection.complete(PlaybackStreamSelection.none);
+    expect(await progress, isFalse);
+    expect(client.calls, ['started:1000:null:null:null']);
+  });
+
   test('orders stopped after start even when stream selection is still resolving', () async {
     final client = _RecordingClient();
     final session = PlaybackReportSession(client: client, itemId: 'item-1');
